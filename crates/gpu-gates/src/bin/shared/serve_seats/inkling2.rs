@@ -70,8 +70,9 @@
 //! a file that takes the mixed or the hosted one is refused by name under a draft word.
 //! Unset, the seat serves the DSpark draft under the width chooser where the draft is
 //! found as `dspark` finds it and the whole-card plan holds it ([`UNSET_SERVES_DSPARK`]), and
-//! the plain path otherwise; `off` serves the plain path. The `draft rule` record names which
-//! and why ([`draft_of`]). A request that samples runs plain steps under a draft. Under a
+//! the recall draft where it is not; the plain path where the load is not the whole-card
+//! one or the plan does not hold a draft beside the context; `off` serves the plain path.
+//! The `draft rule` record names which and why ([`draft_of`]). A request that samples runs plain steps under a draft. Under a
 //! DSpark draft a cut anywhere but where the draft stands keeps nothing and the prompt is fed
 //! again through the draft ([`ServedDraft::keep`]).
 //!
@@ -110,7 +111,7 @@ use bloomery_gpu_gates::need;
 use bloomery_gpu_gates::record::{self, Record};
 use bloomery_gpu_gates::side_seat;
 use bloomery_gpu_gates::{GateError, gpu_census, ref_model_path};
-use bloomery_levers::{DraftWord, HostCfg, Levers};
+use bloomery_levers::{DraftWord, HostCfg, Ink2PassAct, Levers};
 use gguf::Split;
 use model::arch::Arch;
 use model::arch::inkling2::hparams::{Hparams, PASSES_OVERRIDE};
@@ -167,6 +168,8 @@ pub const ACTS_ON: &[&str] = &[
     bloomery_levers::INK2_PASSES,
     bloomery_levers::INK2_LOOPCD,
     bloomery_levers::INK2_LOOPCD_REF,
+    bloomery_levers::INK2_PASS_ACT,
+    bloomery_levers::RECALL_WIDE,
     bloomery_levers::HOST_POPULATE,
     bloomery_levers::HOST_LOCK,
     bloomery_levers::CARD_DONTNEED,
@@ -186,18 +189,24 @@ const _: () = assert!(VERIFY_ROWS == <Body as Rows>::MAX_ROWS);
 
 /// The draft words this seat serves. `dspark` needs the DSpark draft's reader (`dspark-hf`).
 #[cfg(feature = "dspark-hf")]
-const DRAFT_WORDS: [DraftWord; 3] = [DraftWord::Lookup, DraftWord::Dspark, DraftWord::Off];
+const DRAFT_WORDS: [DraftWord; 4] = [
+    DraftWord::Lookup,
+    DraftWord::Recall,
+    DraftWord::Dspark,
+    DraftWord::Off,
+];
 #[cfg(not(feature = "dspark-hf"))]
-const DRAFT_WORDS: [DraftWord; 2] = [DraftWord::Lookup, DraftWord::Off];
+const DRAFT_WORDS: [DraftWord; 3] = [DraftWord::Lookup, DraftWord::Recall, DraftWord::Off];
 
 /// The draft words this seat serves, as a refusal names them.
 #[cfg(feature = "dspark-hf")]
-const DRAFT_WORDS_DOC: &str = "the lookup draft (lookup) and the DSpark draft of the official checkpoint folder (dspark), off or unset";
+const DRAFT_WORDS_DOC: &str = "the lookup draft (lookup), the recall draft (recall) and the DSpark draft of the official checkpoint folder (dspark), off or unset";
 #[cfg(not(feature = "dspark-hf"))]
-const DRAFT_WORDS_DOC: &str = "the lookup draft (lookup), off or unset";
+const DRAFT_WORDS_DOC: &str = "the lookup draft (lookup), the recall draft (recall), off or unset";
 
-/// `BLOOMERY_DRAFT` with `BLOOMERY_MTP_WIDTH`'s mode: unset and `off` serve the plain path,
-/// `lookup` and `dspark` a draft behind the width chooser; any other word is refused by name.
+/// `BLOOMERY_DRAFT` with `BLOOMERY_MTP_WIDTH`'s mode: `off` serves the plain path, `lookup`,
+/// `recall` and `dspark` a draft behind the width chooser, unset one of them ([`draft_of`]); any
+/// other word is refused by name.
 fn draft_asked(levers: &Levers) -> Result<(Option<DraftWord>, WidthMode), GateError> {
     let width = WidthMode::of(levers.mtp_width())?;
     let word = levers.draft_word(&DRAFT_WORDS).map_err(|e| {
@@ -219,7 +228,7 @@ fn whole_card_plan<'a>(
     ctx: u64,
     levers: &PlanLevers,
 ) -> Result<Plan<'a>, PlaceError> {
-    let plan = inputs.plan(machine, ctx, levers)?;
+    let plan = inputs.plan(machine, ctx, levers, bloomery_gpu::NATIVE_FP4)?;
     let broken = plan.violations();
     if !broken.is_empty() {
         return Err(PlaceError::Broken(broken));
@@ -248,7 +257,7 @@ fn hosted_plan<'a>(
     ctx: u64,
     levers: &PlanLevers,
 ) -> Result<Plan<'a>, PlaceError> {
-    let plan = inputs.plan(machine, ctx, levers)?;
+    let plan = inputs.plan(machine, ctx, levers, bloomery_gpu::NATIVE_FP4)?;
     let broken = plan.violations();
     if !broken.is_empty() {
         return Err(PlaceError::Broken(broken));
@@ -479,7 +488,7 @@ const FOLDER_LIMIT: u64 = 1 << 20;
 /// decided before the plan.
 #[derive(Clone)]
 struct OpenDraft {
-    /// The draft word: `lookup`, or `dspark` with its folder.
+    /// The draft word: `lookup` or `recall`, or `dspark` with its folder.
     word: DraftWord,
     /// The width chooser's mode.
     width: WidthMode,
@@ -490,7 +499,7 @@ struct OpenDraft {
     /// What the plan sets aside for a DSpark draft beside its context planes, and the bytes a
     /// position of context adds to it, computed from the opened draft's own file and shape in
     /// either form ([`draft_open::Draft::reserve_fixed`], [`draft_open::Draft::reserve_per_pos`]);
-    /// 0 for the lookup.
+    /// 0 for the lookup and the recall draft.
     reserve_fixed: u64,
     reserve_per_pos: u64,
     /// The folder target's dense setting and pass count, read again for the draft's anchor.
@@ -512,6 +521,11 @@ struct OpenSeat {
     /// LoopCD-Hidden's strength and reference pass, where the strength is set and not 0
     /// (`GpuModel::set_loopcd`, applied before the step is captured).
     loopcd: Option<(f32, u32)>,
+    /// The rows the prompt pass's routed GEMMs read (`BLOOMERY_INK2_PASS_ACT`).
+    pass_act: Ink2PassAct,
+    /// The wide verify window the conv rings are built for (`BLOOMERY_RECALL_WIDE`), `None` the
+    /// captured verify's. A placed load builds for the window its inputs carry, which is this one.
+    window: Option<place::WideVerify>,
     /// The placed load's inputs, for a file whose experts the card leg does not run.
     placed: Option<PlacedOpen>,
 }
@@ -539,17 +553,23 @@ impl Inkling2 {
         let mut m = match a.placed {
             None => {
                 let gpu = Gpu::open_card_after_hook(&a.card, a.device)?;
-                GpuModel::<Body>::open(gpu, file, a.ctx)?
+                GpuModel::<Body>::open_with(gpu, file, a.ctx, a.window)?
             }
             Some(p) => {
                 let (split, _) = file.into_whole();
-                let plan = p.inputs.plan(&p.machine, a.ctx as u64, &p.levers)?;
+                let plan = p.inputs.plan(
+                    &p.machine,
+                    a.ctx as u64,
+                    &p.levers,
+                    bloomery_gpu::NATIVE_FP4,
+                )?;
                 GpuModel::<Body>::open_placed(split, &plan, &p.inputs, 0, p.host)?
             }
         };
         if let Some((omega, reference)) = a.loopcd {
             m.set_loopcd(omega, reference)?;
         }
+        m.set_pass_act(a.pass_act)?;
         // The draft's taps before the first capture: a capture made before them would not write
         // them.
         let taps = match &a.draft {
@@ -580,6 +600,9 @@ impl Inkling2 {
             None => ServedDraft::off(),
             Some(d) if d.word == DraftWord::Lookup => {
                 ServedDraft::lookup(&mut s, 1, d.width, &mut Quiet, None)?
+            }
+            Some(d) if d.word == DraftWord::Recall => {
+                ServedDraft::recall(&mut s, 1, d.width, &mut Quiet, None)?
             }
             Some(d) => open_dspark(&mut s, (&a.path, &a.card, a.device, a.ctx), d)?,
         };
@@ -842,8 +865,9 @@ impl Seat for Inkling2 {
 }
 
 /// What the unset `BLOOMERY_DRAFT` serves: the DSpark draft under the width chooser where its
-/// folder is found and the whole-card plan holds it beside the context, else the plain path
-/// ([`draft_of`]). The serving default; false serves the plain path unset, as `off` does.
+/// folder is found and the whole-card plan holds it beside the context, else the recall draft, else
+/// the plain path ([`draft_of`]). The serving default; false serves the plain path unset, as `off`
+/// does.
 const UNSET_SERVES_DSPARK: bool = true;
 
 /// What `BLOOMERY_DRAFT` resolved to before the plan ([`draft_of`]): the draft the load opens,
@@ -851,12 +875,32 @@ const UNSET_SERVES_DSPARK: bool = true;
 struct DraftRule {
     draft: Option<OpenDraft>,
     why: String,
-    /// The draft is the unset word's: a plan the draft's reserve leaves short serves the plain
-    /// path instead ([`DraftRule::plain`]), where a set word's is the plan's refusal.
+    /// The draft is the unset word's: where a plan the draft's reserve (or the whole-card plan
+    /// the verify needs) leaves short, the DSpark draft yields to the recall draft and either to
+    /// the plain path ([`DraftRule::plain`]); a set word's is the plan's refusal.
     unset: bool,
 }
 
 impl DraftRule {
+    /// The recall draft the unset word serves where it finds no DSpark draft to serve, `why`
+    /// the record's reason: the draft reads no file and sets no bytes aside, and a plan that does not
+    /// hold the verify beside the context serves the plain path instead ([`DraftRule::unset`]).
+    fn unset_recall(width: WidthMode, dense: (bool, Option<usize>), why: String) -> DraftRule {
+        DraftRule {
+            draft: Some(OpenDraft {
+                word: DraftWord::Recall,
+                width,
+                source: None,
+                taps: Vec::new(),
+                reserve_fixed: 0,
+                reserve_per_pos: 0,
+                dense,
+            }),
+            why,
+            unset: true,
+        }
+    }
+
     /// The plain path for `why`; a set width lever is refused by name, since nothing drafts.
     fn plain(levers: &Levers, why: String) -> Result<DraftRule, GateError> {
         refuse_plain_width(levers, Some(&why))?;
@@ -871,6 +915,7 @@ impl DraftRule {
     fn eprint(&self) {
         let drafts = self.draft.as_ref().map_or("off", |d| match d.word {
             DraftWord::Lookup => "lookup",
+            DraftWord::Recall => "recall",
             _ => "dspark",
         });
         Record::new(&record::DRAFT_RULE)
@@ -881,12 +926,13 @@ impl DraftRule {
 }
 
 /// The draft the seat serves, as `BLOOMERY_DRAFT`, the width chooser's mode and the files
-/// decide before any plan. `lookup` needs no file; `dspark` reads its folder or GGUF file
+/// decide before any plan. `lookup` and `recall` need no file; `dspark` reads its folder or GGUF file
 /// ([`dspark_source_of`]) and holds the draft's taps against the target's visits
 /// ([`visits_of`]); a draft word asks for a whole-card load, each miss refused by name. Unset
 /// takes the DSpark draft as `dspark` would ([`UNSET_SERVES_DSPARK`]), and each miss — no
-/// folder or file, two candidates, a GGUF draft of another model, a build without the draft's reader, a load the verify does not run on, taps past the
-/// visits — is the plain path with its why instead of a refusal.
+/// folder or file, two candidates, a GGUF draft of another model, a build without the draft's
+/// reader, taps past the visits — is the recall draft with its why instead of a refusal; a load
+/// the verify does not run on is the plain path with its why.
 fn draft_of(
     levers: &Levers,
     (path, hp): (&Path, &Hparams),
@@ -933,10 +979,10 @@ fn draft_of(
         )
         .into());
     }
-    if word == Some(DraftWord::Lookup) {
+    if let Some(history @ (DraftWord::Lookup | DraftWord::Recall)) = word {
         return Ok(DraftRule {
             draft: Some(OpenDraft {
-                word: DraftWord::Lookup,
+                word: history,
                 width,
                 source: None,
                 taps: Vec::new(),
@@ -950,10 +996,14 @@ fn draft_of(
     }
     #[cfg(feature = "dspark-hf")]
     {
-        // A miss the unset word serves plain with its why; a set word's is the refusal.
+        // A miss the unset word serves recall with its why; a set word's is the refusal.
         let missed = |why: String, hint: &str| -> Result<DraftRule, GateError> {
             if unset {
-                return DraftRule::plain(levers, format!("unset: {why}"));
+                return Ok(DraftRule::unset_recall(
+                    width,
+                    dense,
+                    format!("unset: {why}"),
+                ));
             }
             Err(format!("{named}: {why}{hint}").into())
         };
@@ -984,7 +1034,7 @@ fn draft_of(
             // A folder's refusal stays one for the unset word too; a GGUF's is a plain path with
             // its why (a draft of another model, a type the load does not read, a missing tensor).
             Err(e) if unset && matches!(form, DsparkForm::Gguf(_)) => {
-                return DraftRule::plain(levers, format!("unset: {e}"));
+                return Ok(DraftRule::unset_recall(width, dense, format!("unset: {e}")));
             }
             Err(e) => return Err(e),
         };
@@ -1019,12 +1069,13 @@ fn draft_of(
     }
     #[cfg(not(feature = "dspark-hf"))]
     {
-        let _ = (hp, width, dense);
+        let _ = hp;
         if unset {
-            return DraftRule::plain(
-                levers,
+            return Ok(DraftRule::unset_recall(
+                width,
+                dense,
                 "unset: this build reads no DSpark draft (the dspark-hf feature)".to_owned(),
-            );
+            ));
         }
         Err(no_dspark_reader())
     }
@@ -1173,7 +1224,14 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         a.template_file.path(),
         "inkling2",
     )?;
-    let inputs = Inputs::read(split)?;
+    let window = levers
+        .recall_wide()
+        .map(place::WideVerify::new)
+        .transpose()?;
+    let inputs = match window {
+        Some(w) => Inputs::read(split)?.with_verify_window(w)?,
+        None => Inputs::read(split)?,
+    };
     let hp = Hparams::read(split).map_err(|e| format!("{}: {e}", path.display()))?;
     let plan_levers = PlanLevers::from_levers(&levers)?;
     let (slots, from) = slots_of(a.parallel, a.ctx.is_some(), DEFAULT_SLOTS)?;
@@ -1263,18 +1321,30 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
             })
         })
     };
-    // The unset word's draft yields to the plain path where its reserve leaves the card short.
+    // The unset word's draft yields where its reserve leaves the card short: the DSpark draft to
+    // the recall draft, which sets nothing aside, and either to the plain path.
     let asked = match choose(rule.draft.as_ref()) {
         Err(e) if rule.unset => {
-            let plain = choose(None)?;
-            rule = DraftRule::plain(
-                &levers,
-                format!(
-                    "{}: the plan does not hold the draft beside the context: {e}",
-                    rule.why
-                ),
-            )?;
-            plain
+            let why = format!(
+                "{}: the plan does not hold the draft beside the context: {e}",
+                rule.why
+            );
+            let recall = rule
+                .draft
+                .as_ref()
+                .filter(|d| d.word == DraftWord::Dspark)
+                .map(|d| DraftRule::unset_recall(d.width, d.dense, why.clone()));
+            match recall.and_then(|r| choose(r.draft.as_ref()).ok().map(|a| (a, r))) {
+                Some((asked, recalled)) => {
+                    rule = recalled;
+                    asked
+                }
+                None => {
+                    let plain = choose(None)?;
+                    rule = DraftRule::plain(&levers, why)?;
+                    plain
+                }
+            }
         }
         asked => asked?,
     };
@@ -1322,6 +1392,8 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         loopcd: levers
             .ink2_loopcd()
             .map(|omega| (omega, levers.ink2_loopcd_ref())),
+        pass_act: levers.ink2_pass_act(),
+        window,
         placed: host_experts.then(|| PlacedOpen {
             inputs,
             machine: machine.clone(),

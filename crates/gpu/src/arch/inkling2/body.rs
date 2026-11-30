@@ -18,16 +18,18 @@
 //!    k and v norms);
 //! 4. the projections of q, k, v, the relative rows, the sink logits and the output gate (and a
 //!    windowless visit's conv taps), one launch with the input norms (`norm_proj`) where q, k, v,
-//!    rel and gate are Q8_0 and the sinks and taps F32, the k and v short convs on the visit's
-//!    ring, the epilogues
-//!    and the f16 append (`qk_clip`), the rel-bias attention with the per-query sink
-//!    (`rel_bias`), the sigmoid output gate, the output projection and its post conv;
+//!    rel and gate are Q8_0 and the sinks and taps F32, then one launch (`qk_clip`) for the k and
+//!    v short convs on the visit's ring, the epilogues and the f16 append, the rel-bias attention
+//!    with the per-query sink (`rel_bias`), the sigmoid output gate, the output projection and
+//!    its post conv (one launch where the projection is Q8_0, `conv_tail`);
 //! 5. the block join: a visit of a block's first layer banks the stream and the attention output
-//!    is the new stream; any other adds the two;
+//!    is the new stream; any other adds the two (the add is in the output projection's launch
+//!    where that runs the post conv);
 //! 6. the feed-forward block in the three parts a placed body attaches its host tier between:
 //!    the front ([`Walk::ffn_front`]: the mix, the ffn controller where the messages run, the
 //!    ffn norm and the router), the shadow ([`Walk::ffn_shadow`]: the card's slots, every expert
-//!    resident) and the back ([`Walk::ffn_back`]: the post conv and the stream's sum).
+//!    resident, and in the sum's launch the post conv and the stream's sum) and the back
+//!    ([`Walk::ffn_back`], where the host tier made the sum: the post conv and the stream's sum).
 //!
 //! After the last visit the head's mix of the banked blocks and the stream is the output head's
 //! input; the head softcaps the logits and writes the padded columns past the unpadded
@@ -49,7 +51,7 @@ use super::state::{self, StepIn, VisitStore, WORD_POS, WORD_RING, WORD_TOKEN};
 use crate::arch::hybrid::{Acts, DecodeInput, GqaCx, Site};
 use crate::attn_res::{AttnResKernels, AttnResNormedArgs, MAX_NQ, MAX_VECS};
 use crate::attn_res_step::{AttnResStepKernels, MixStepScratch};
-use crate::card_leg::{CardLeg, LegBufs, LegRun, LegShape, LegStacks, LegSum};
+use crate::card_leg::{CardLeg, LegBufs, LegRun, LegShape, LegStacks, QuantRun};
 use crate::draft_taps::DraftTaps;
 use crate::flash_gqa::{FlashGqaKernels, window_segments};
 use crate::folder::Model;
@@ -61,6 +63,7 @@ use crate::host::swap::Residency;
 use crate::host::swap_source::{DEADLINE, LIVE_DELAY, ResidencySpec, hosted_stacks_named};
 use crate::kquant::Act;
 use crate::linear::conv_res::{ConvResArgs, ConvResKernels};
+use crate::linear::conv_tail::{CardAccConvArgs, ConvTailKernels, GemvConvArgs, TailConvArgs};
 use crate::linear::out_gate::{OutGateArgs, OutGateKernels};
 use crate::loop_control::{LoopControlArgs, LoopControlKernels, MAX_MODULES, scratch_len};
 use crate::model::{
@@ -70,15 +73,16 @@ use crate::model::{
 use crate::norm_proj::{self, F32Site, NormProjArgs, NormProjKernels, Q8Site};
 use crate::norm_proj_bf16::{self, Bf16Site, NormProjBf16Args, NormProjBf16Kernels};
 use crate::q38::{EmbedIo, Q38Kernels};
-use crate::qk_clip::{QkClipArgs, QkClipKernels};
+use crate::qk_clip::{CONV_TAPS, QkClipArgs, QkClipConv, QkClipKernels};
 use crate::rel_bias::{REL, RelBiasArgs, RelBiasKernels};
+use crate::route_norm::{self, RouteNormArgs, RouteNormKernels, RouteNormOut};
 use crate::routed_block::RouteIn;
 use crate::site::{self, KGemvKernels, SiteTy};
-use crate::tensor::{PartedBuffer, Window, WindowMut, copy_row};
+use crate::tensor::{PartedBuffer, Q8Act, Window, WindowMut, copy_row};
 use crate::weights::Weights;
 use crate::{Gpu, GpuError};
 use bloomery_levers::{
-    ChurnHosting, HostCfg, INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_REF, INK2_PASSES,
+    ChurnHosting, HostCfg, INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_REF, INK2_PASSES, Ink2PassAct,
 };
 use chain::linear::Ring;
 use cuda_core::{CudaStream, DeviceBuffer};
@@ -127,6 +131,8 @@ pub(super) const DENSE_TYPES: &[SiteTy] = &[
     SiteTy::F32,
     SiteTy::Bf16,
 ];
+// The shadow's sum is the eight-slot entry's.
+const _: () = assert!(N_USED == crate::card_slots::SLOTS_8);
 /// The logit the head writes at a padded column: far under any softcapped logit, finite, so the
 /// argmax reads the unpadded vocabulary and the finite argmax's check holds.
 pub const PAD_LOGIT: f32 = -1.0e30;
@@ -239,6 +245,10 @@ struct Dims {
     n_head: usize,
     n_kv: usize,
     taps: usize,
+    /// The visits' conv ring: `taps` taps over the verify window the load was built for. Every
+    /// launch that reads or writes a ring, every store's size and [`Body::rollback_reach`] take it
+    /// from here, so the ring's rows are one value.
+    ring: Ring,
     window: usize,
     ff: usize,
     n_expert: usize,
@@ -260,18 +270,27 @@ struct Kernels {
     proj_bf16: NormProjBf16Kernels,
     ctrl: LoopControlKernels,
     conv: ConvResKernels,
+    /// The post convs run in the tails of the output projection and the card sum.
+    tail: ConvTailKernels,
     clip: QkClipKernels,
     rel: RelBiasKernels,
     out_gate: OutGateKernels,
     router: Route,
+    /// The feed-forward norm, its q8_1 form and the router in one launch, where the router is the
+    /// 128-expert instance and the model's width is one the launch takes
+    /// ([`route_norm::takes_width`]); `None` runs the norm, the router and the card leg's
+    /// quantize as three launches.
+    route_norm: Option<RouteNormKernels>,
     leg: CardLeg,
     /// The LoopCD-Hidden boundary step ([`loop_cd`]).
     loop_cd: LoopCdKernels,
 }
 
 impl Kernels {
-    fn load(gpu: &Gpu, n_expert: usize) -> Result<Kernels, GpuError> {
+    /// The kernels for `n_expert` experts and a model `n` wide.
+    fn load(gpu: &Gpu, n_expert: usize, n: usize) -> Result<Kernels, GpuError> {
         let ctx = gpu.context();
+        let router = Route::load(ctx, n_expert)?;
         Ok(Kernels {
             kgemv: KGemvKernels::load(gpu)?,
             g32: Gemm32Kernels::load(ctx)?,
@@ -283,13 +302,46 @@ impl Kernels {
             proj_bf16: NormProjBf16Kernels::load(ctx)?,
             ctrl: LoopControlKernels::load(ctx)?,
             conv: ConvResKernels::load(ctx)?,
+            tail: ConvTailKernels::load(ctx)?,
             clip: QkClipKernels::load(ctx)?,
             rel: RelBiasKernels::load(ctx)?,
             out_gate: OutGateKernels::load(ctx)?,
-            router: Route::load(ctx, n_expert)?,
+            // The three-launch front is the one the 384-expert router always runs, and any width
+            // the fused entry refuses runs the same: selected here, once, never at a step.
+            route_norm: match &router {
+                Route::E128(_) if route_norm::takes_width(n) => Some(RouteNormKernels::load(ctx)?),
+                Route::E128(_) | Route::E384(_) => None,
+            },
+            router,
             leg: CardLeg::load(gpu)?,
             loop_cd: LoopCdKernels::load(ctx)?,
         })
+    }
+}
+
+/// What the fused feed-forward front ([`RouteNormKernels`]) and the card leg behind it keep beside
+/// the step's rows.
+struct FrontBufs {
+    /// The normed row's q8_1 planes, which the fused launch writes for the card leg.
+    act: Q8Act,
+    /// The fused launch's block ticket, zero between launches.
+    ticket: DeviceBuffer<u32>,
+    /// The card leg's down rows where it reads `act`.
+    down: DeviceBuffer<f32>,
+}
+
+impl FrontBufs {
+    /// The buffers for a model `n` wide. Load-time only.
+    fn new(stream: &CudaStream, n: usize) -> Result<FrontBufs, GpuError> {
+        Ok(FrontBufs {
+            act: Q8Act::with_k(stream, 1, n)?,
+            ticket: DeviceBuffer::zeroed(stream, 1)?,
+            down: DeviceBuffer::zeroed(stream, N_USED * n)?,
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        self.act.device_bytes() + self.ticket.num_bytes() + self.down.num_bytes()
     }
 }
 
@@ -327,6 +379,8 @@ struct Scratch {
     fmix: DeviceBuffer<f32>,
     fctl: DeviceBuffer<f32>,
     fxn: DeviceBuffer<f32>,
+    /// The fused feed-forward front's own buffers, where the body loaded it.
+    front: Option<FrontBufs>,
     moe: DeviceBuffer<f32>,
     /// A placed layer's card slots' weighted sum, which the host's joins to make `moe`.
     cacc: DeviceBuffer<f32>,
@@ -349,7 +403,15 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn new(stream: &CudaStream, d: &Dims, pad: usize, router: &Route) -> Result<Scratch, GpuError> {
+    /// The step's buffers for `router`'s instance, with the fused front's own (`fused`) where the
+    /// body runs that launch. Load-time only.
+    fn new(
+        stream: &CudaStream,
+        d: &Dims,
+        pad: usize,
+        router: &Route,
+        fused: bool,
+    ) -> Result<Scratch, GpuError> {
         let z = |len: usize| -> Result<DeviceBuffer<f32>, GpuError> {
             Ok(DeviceBuffer::zeroed(stream, len.max(1))?)
         };
@@ -390,6 +452,7 @@ impl Scratch {
             fmix: z(n)?,
             fctl: z(n)?,
             fxn: z(n)?,
+            front: fused.then(|| FrontBufs::new(stream, n)).transpose()?,
             moe: z(n)?,
             cacc: z(n)?,
             ffn_out: z(n)?,
@@ -455,6 +518,7 @@ impl Scratch {
             + self.leg.bytes()
             + self.mix_step.bytes()
             + self.route.bytes()
+            + self.front.as_ref().map_or(0, FrontBufs::bytes)
     }
 }
 
@@ -596,6 +660,19 @@ impl GpuModel<Body> {
         Ok(())
     }
 
+    /// The rows the prompt pass's routed GEMMs read from the next prompt call on
+    /// (`BLOOMERY_INK2_PASS_ACT`): FP4 planes for both roles (`full`, how a load starts), for the
+    /// gate·up alone, or q8 blocks for both (`exact`), on the layers whose experts are NVFP4. A
+    /// decode step and a verify read none of them. A load with no prompt pass has nothing to set
+    /// and takes any word.
+    pub fn set_pass_act(&mut self, act: Ink2PassAct) -> Result<(), GpuError> {
+        const WHAT_S: &str = "inkling2::set_pass_act";
+        if let Some(pass) = self.body_parts(WHAT_S)?.2.pass.as_mut() {
+            pass.set_act(act);
+        }
+        Ok(())
+    }
+
     /// The whole model of `file` (a GGUF split, or a checkpoint folder's header and part source)
     /// resident on `gpu`, plus the output head: the dense sites and the f32 tables as the file holds
     /// them, a BF16 attention projection, token embedding and head in their stored words
@@ -609,10 +686,27 @@ impl GpuModel<Body> {
     /// key head, a file whose tensors and prompt pass ([`place::pass_bytes`]) exceed the card's
     /// free bytes.
     pub fn open(gpu: Gpu, file: impl Into<Model>, ctx: usize) -> Result<GpuModel<Body>, GpuError> {
+        GpuModel::<Body>::open_with(gpu, file, ctx, None)
+    }
+
+    /// [`GpuModel::<Body>::open`] with the visits' conv rings built for the verify window
+    /// `window` (`BLOOMERY_RECALL_WIDE`) where one is given, so a rollback of up to that many
+    /// positions below the written end finds every input its next step reads
+    /// ([`Body::rollback_reach`]); `None` builds the captured verify's ring.
+    pub fn open_with(
+        gpu: Gpu,
+        file: impl Into<Model>,
+        ctx: usize,
+        window: Option<place::WideVerify>,
+    ) -> Result<GpuModel<Body>, GpuError> {
         let (file, origin) = file.into().into_whole();
         let n_layers = block_count(&file, OPEN)?;
         let hp = Hparams::read(&file).map_err(|e| GpuError::plan(WHAT, e))?;
-        let reserve = place::pass_bytes(&pass::shape_of(&hp, &file)?, place::pass_rows(ctx));
+        let reserve = place::pass_bytes(
+            &pass::shape_of(&hp, &file)?,
+            place::pass_rows(ctx),
+            crate::NATIVE_FP4,
+        );
         let (free, total) = gpu.mem_info()?;
         let bytes: u64 = file.iter_tensors().map(|(_, t)| t.nbytes).sum();
         if usize::try_from(bytes + reserve).map_or(true, |b| b > free) {
@@ -633,7 +727,7 @@ impl GpuModel<Body> {
             true,
             |gpu, w| {
                 let stacks = prepare_stacks(gpu.stream(), &file, w, &hp)?;
-                Body::load(gpu, &file, w, (hp, ctx), (Some(stacks), None))
+                Body::load(gpu, &file, w, (hp, ctx, window), (Some(stacks), None))
             },
         )
     }
@@ -700,11 +794,11 @@ impl GpuModel<Body> {
                     gpu,
                     file,
                     w,
-                    (hp.clone(), ctx),
+                    (hp.clone(), ctx, inputs.verify_window),
                     (Some(halves), Some((open, card))),
                 )?;
                 let reserve = inputs
-                    .pass_reserve(plan.ctx_max)
+                    .pass_reserve(plan.ctx_max, crate::NATIVE_FP4)
                     .map_err(|e| GpuError::plan(PLAN, e))?;
                 let shape = pass::shape_of(hp, file)?;
                 body.attach_pass(gpu, (&shape, place::pass_rows(ctx)), reserve)?;
@@ -988,10 +1082,11 @@ impl Body {
         gpu: &Gpu,
         file: &Split,
         w: &Weights,
-        (hp, ctx): (Hparams, usize),
+        (hp, ctx, window): (Hparams, usize, Option<place::WideVerify>),
         (stacks, placed): (Option<Vec<[String; 3]>>, PlacedOpen<'_>),
     ) -> Result<Body, GpuError> {
         let stream = gpu.stream();
+        let pass = window.map_or(runtime::stores::PASS_ROWS, place::WideVerify::rows);
         if hp.dialect != Dialect::Unsloth {
             return Err(GpuError::shape(
                 WHAT,
@@ -1029,7 +1124,7 @@ impl Body {
                 ),
             ));
         }
-        let k = Kernels::load(gpu, hp.n_expert)?;
+        let k = Kernels::load(gpu, hp.n_expert, n)?;
         let core = hp.loop_.filter(|lp| lp.passes > 1);
         let loop_spec = hp.loop_.map(|lp| LoopSpec {
             core_start: lp.core_start as u32,
@@ -1053,12 +1148,23 @@ impl Body {
                 ),
             ));
         }
+        if hp.conv != CONV_TAPS {
+            return Err(GpuError::shape(
+                WHAT,
+                format!(
+                    "{} conv taps: the step's k and v convs run inside the epilogue launch, \
+                     built for {CONV_TAPS}",
+                    hp.conv
+                ),
+            ));
+        }
         let kvw = n_kv * HEAD;
         let d = Dims {
             n,
             n_head,
             n_kv,
             taps: hp.conv,
+            ring: Ring::with_pass(hp.conv, pass),
             window: hp.swa,
             ff: hp.expert_ff[0],
             n_expert: hp.n_expert,
@@ -1145,7 +1251,7 @@ impl Body {
             visits.iter().map(|v| hp.windowed[v.layer as usize]),
             (n_kv, HEAD),
             (hp.swa, ctx),
-            (Ring::new(d.taps), d.ch),
+            (d.ring, d.ch),
         );
         let stores = shapes
             .into_iter()
@@ -1190,7 +1296,7 @@ impl Body {
         Ok(Body {
             pass,
             verify,
-            s: Scratch::new(stream, &d, pad, &k.router)?,
+            s: Scratch::new(stream, &d, pad, &k.router, k.route_norm.is_some())?,
             k,
             placed,
             step_in: StepIn::new(stream)?,
@@ -1235,8 +1341,8 @@ impl Body {
             .ok_or(GpuError::state(WHAT_A, "a placed load"))?;
         let side = &placed.host.side;
         let counts = side.hosted_set().into_iter().map(|l| side.n_card(l));
-        let need =
-            place::pass_bytes(shape, rows) + PlacedPass::bytes_at(shape, rows, counts) as u64;
+        let need = place::pass_bytes(shape, rows, crate::NATIVE_FP4)
+            + PlacedPass::bytes_at(shape, rows, counts) as u64;
         if (gpu.alloc_room()? as u64) < need {
             return Ok(());
         }
@@ -1255,12 +1361,14 @@ impl Body {
 
     /// The positions a rollback takes back, from the written end: every store is positional, so
     /// the least of the conv ring's reach and each windowed visit ring's slack
-    /// ([`runtime::stores::rollback_reach`]).
+    /// ([`runtime::stores::rollback_reach_for`] at the verify window the ring was built for:
+    /// [`runtime::stores::PASS_ROWS`] unless the load was given a wider one).
     #[must_use]
     pub fn rollback_reach(&self) -> u32 {
         let window = self.hp.swa as u64;
-        runtime::stores::rollback_reach(
+        runtime::stores::rollback_reach_for(
             self.d.taps,
+            self.d.ring.pass(),
             self.stores
                 .iter()
                 .filter(|s| s.shape.ring)
@@ -1295,6 +1403,27 @@ impl Body {
     #[must_use]
     pub fn norm_proj(&self, l: usize) -> bool {
         self.layers.get(l).is_some_and(|x| x.norm_proj)
+    }
+
+    /// Whether stored layer `l`'s output projection runs its post conv and join in its own launch
+    /// (a Q8_0 projection) on a step without the imatrix collector.
+    #[must_use]
+    pub fn o_tail(&self, l: usize) -> bool {
+        self.layers.get(l).is_some_and(|x| x.o.ty == SiteTy::Q8_0)
+    }
+
+    /// Whether the feed-forward's norm and the router run as one launch (the 128-expert router) on
+    /// a step without the imatrix collector.
+    #[must_use]
+    pub fn route_norm(&self) -> bool {
+        self.k.route_norm.is_some()
+    }
+
+    /// Whether the card leg reads the q8_1 planes that launch writes, on a step without the
+    /// imatrix collector: the whole-card body, which runs the leg itself.
+    #[must_use]
+    pub fn leg_prequant(&self) -> bool {
+        self.route_norm() && self.placed.is_none()
     }
 
     /// The stored layers the visits run.
@@ -1531,7 +1660,13 @@ impl Body {
             n_msg: 0,
             banked: false,
             loopcd: *loopcd,
+            route_norm: k
+                .route_norm
+                .as_ref()
+                .filter(|_| crate::imatrix::collector().is_none()),
+            prequant: false,
         };
+        walk.prequant = walk.route_norm.is_some() && placed.is_none();
         let core = hp.loop_.filter(|lp| lp.passes > 1);
         match placed.as_mut() {
             Some(Placed {
@@ -1573,8 +1708,7 @@ impl Body {
                     let msg = *messages && v.pass > 0 && layer.ctrl.is_some();
                     walk.attn_half(slot, (l, layer), &mut stores[slot], msg)?;
                     walk.ffn_front(slot, layer, msg)?;
-                    walk.ffn_shadow(slot, layer)?;
-                    walk.ffn_back(slot, layer, &mut stores[slot])?;
+                    walk.ffn_shadow(slot, layer, &mut stores[slot])?;
                     if let Some(t) = taps.as_mut() {
                         walk.tap(t, slot)?;
                     }
@@ -1634,6 +1768,12 @@ struct Walk<'a> {
     /// LoopCD-Hidden at the loop→coda boundary ([`Walk::pass_edge`], [`Walk::loop_boundary`]);
     /// `None` off.
     loopcd: Option<LoopCd>,
+    /// The fused feed-forward norm and router ([`RouteNormKernels`]) where the router is the
+    /// 128-expert instance and no collector reads the norm's input.
+    route_norm: Option<&'a RouteNormKernels>,
+    /// The card leg reads the fused launch's q8_1 planes: the whole-card step, where the walk's
+    /// own shadow runs the leg (a placed layer's leg quantizes the normed row itself).
+    prequant: bool,
 }
 
 /// `src`'s `rows` rows of `n` from row `from` into `dst` from row `to`, one copy; nothing for no
@@ -2044,44 +2184,14 @@ impl<'a> Walk<'a> {
                 tv.project(cx, acts, slot, &s.xn[iv], &mut s.v_taps)?;
             }
         }
-        // The k and v short convs on the visit's ring.
-        let ring = Ring::new(d.taps);
+        // The k and v short convs on the visit's ring run inside the epilogue's launch, which
+        // appends the key and value rows.
+        let ring = d.ring;
         let (heads, dynamic) = if layer.windowed {
             (0, false)
         } else {
             (d.n_kv, true)
         };
-        {
-            let s = &mut *self.s;
-            let kvw = d.n_kv * HEAD;
-            for (j, (x, taps, y)) in [
-                (&s.k_raw, &s.k_taps, &mut s.k),
-                (&s.v_raw, &s.v_taps, &mut s.v),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                self.k.conv.enqueue(
-                    stream,
-                    ConvResArgs {
-                        ring,
-                        d: kvw,
-                        base: d.bases[j],
-                        ch: d.ch,
-                        heads,
-                        m: 1,
-                        x,
-                        weights: w.f32_buf(STEP, &layer.convs[j])?,
-                        dynamic: taps,
-                        pos: &self.step_in.pos,
-                        fault,
-                        scale: conv_scale(d.taps, dynamic),
-                        y,
-                        state: &mut store.conv,
-                    },
-                )?;
-            }
-        }
         {
             let (s, step_in) = (&mut *self.s, &*self.step_in);
             let word = if store.shape.ring {
@@ -2090,7 +2200,7 @@ impl<'a> Walk<'a> {
                 WORD_POS
             };
             let at = Window::<u32>::of(&step_in.words, word * 4, 1)?;
-            self.k.clip.enqueue(
+            self.k.clip.enqueue_conv(
                 stream,
                 QkClipArgs {
                     q: &mut s.q,
@@ -2115,6 +2225,21 @@ impl<'a> Walk<'a> {
                     fault,
                     cache_k: &mut store.kc,
                     cache_v: &mut store.vc,
+                },
+                QkClipConv {
+                    ring,
+                    ch: d.ch,
+                    base: [d.bases[0], d.bases[1]],
+                    heads,
+                    scale: conv_scale(d.taps, dynamic),
+                    x: [&s.k_raw, &s.v_raw],
+                    weights: [
+                        w.f32_buf(STEP, &layer.convs[0])?,
+                        w.f32_buf(STEP, &layer.convs[1])?,
+                    ],
+                    dynamic: [&s.k_taps, &s.v_taps],
+                    pos: &step_in.pos,
+                    state: &mut store.conv,
                 },
             )?;
             self.k.rel.enqueue(
@@ -2154,7 +2279,44 @@ impl<'a> Walk<'a> {
                 },
             )?;
         }
-        {
+        // The block join: a block's first layer banks the stream and its attention output is the
+        // new stream; any other adds the two.
+        let banked = l % self.block == 0;
+        if banked && self.pushed + 1 >= MAX_VECS {
+            return Err(GpuError::shape(
+                STEP,
+                format!("a bank past {} blocks at visit {slot}", self.pushed),
+            ));
+        }
+        // A Q8_0 output projection runs its post conv and the add of the join in its own launch,
+        // unless the imatrix collector reads the projection's input.
+        let in_tail = layer.o.ty == SiteTy::Q8_0 && crate::imatrix::collector().is_none();
+        if in_tail {
+            let (qs, planes) = w.q8_planes(STEP, &layer.o.name)?;
+            let s = &mut *self.s;
+            self.k.tail.enqueue_gemv_conv(
+                stream,
+                GemvConvArgs {
+                    qs,
+                    d: planes,
+                    x: &s.gated,
+                    conv: TailConvArgs {
+                        ring,
+                        ch: d.ch,
+                        base: d.bases[2],
+                        scale: conv_scale(d.taps, false),
+                        weights: w.f32_buf(STEP, &layer.convs[2])?,
+                        pos: &self.step_in.pos,
+                        state: &mut store.conv,
+                    },
+                    join: !banked,
+                    stream: &s.x,
+                    fault,
+                    out: &mut s.attn_out,
+                    joined: &mut s.ffn_inp,
+                },
+            )?;
+        } else {
             let (cx, acts, s) = (&self.cx, &mut *self.acts, &mut *self.s);
             layer.o.project(cx, acts, slot, &s.gated, &mut s.o)?;
             self.k.conv.enqueue(
@@ -2177,20 +2339,14 @@ impl<'a> Walk<'a> {
                 },
             )?;
         }
-        // The block join: a block's first layer banks the stream and its attention output is the
-        // new stream; any other adds the two.
         let s = &mut *self.s;
-        self.banked = l % self.block == 0;
-        if self.banked {
-            if self.pushed + 1 >= MAX_VECS {
-                return Err(GpuError::shape(
-                    STEP,
-                    format!("a bank past {} blocks at visit {slot}", self.pushed),
-                ));
-            }
+        self.banked = banked;
+        if banked {
             let mut row = WindowMut::<f32>::of_mut(&mut s.banks, self.pushed * n * 4, n)?;
             copy_row(stream, &s.x, &mut row, n)?;
             self.pushed += 1;
+            Ok(())
+        } else if in_tail {
             Ok(())
         } else {
             gpu.elem()
@@ -2253,6 +2409,37 @@ impl<'a> Walk<'a> {
             (true, None) => return Err(GpuError::state(STEP, "a core layer's controllers")),
             (false, _) => &s.fmix,
         };
+        let rin = RouteIn {
+            w: w.f32_tensor(STEP, &layer.router)?,
+            bias: Some(w.f32_buf(STEP, &layer.probs_b)?),
+            scale: self.route_scale,
+            fault,
+        };
+        if let (Some(fused), RouteOut::E128(out)) = (self.route_norm, &mut s.route) {
+            // The norm, its q8_1 form and the router in one launch.
+            let front = s
+                .front
+                .as_mut()
+                .ok_or(GpuError::state(STEP, "the fused front's buffers"))?;
+            return fused.enqueue(
+                stream,
+                RouteNormArgs {
+                    w: rin.w,
+                    x: normed_in,
+                    gain: w.f32_buf(STEP, &layer.ffn_norm)?,
+                    bias: w.f32_buf(STEP, &layer.probs_b)?,
+                    eps: self.eps,
+                    scale: self.route_scale,
+                    fault,
+                },
+                RouteNormOut {
+                    y: &mut s.fxn,
+                    act: &mut front.act,
+                    route: out,
+                    ticket: &mut front.ticket,
+                },
+            );
+        }
         gpu.elem().enqueue_rms_norm(
             stream,
             normed_in,
@@ -2262,12 +2449,6 @@ impl<'a> Walk<'a> {
             1,
             &mut s.fxn,
         )?;
-        let rin = RouteIn {
-            w: w.f32_tensor(STEP, &layer.router)?,
-            bias: Some(w.f32_buf(STEP, &layer.probs_b)?),
-            scale: self.route_scale,
-            fault,
-        };
         self.k.router.route(stream, &s.fxn, &rin, &mut s.route)
     }
 
@@ -2285,10 +2466,19 @@ impl<'a> Walk<'a> {
             .transpose()
     }
 
-    /// The feed-forward block's shadow: every pick on the card's slots (every expert resident,
-    /// so a pick's id is its place), the slots' weighted sum.
-    fn ffn_shadow(&mut self, slot: usize, layer: &Layer) -> Result<(), GpuError> {
+    /// The feed-forward block's shadow and back where every expert is resident: every pick on the
+    /// card's slots (every expert resident, so a pick's id is its place), then one launch for the
+    /// slots' weighted sum, the post conv of the sum and the stream's add. A placed layer's host
+    /// tier makes the sum another way and runs [`Walk::ffn_back`].
+    fn ffn_shadow(
+        &mut self,
+        slot: usize,
+        layer: &Layer,
+        store: &mut VisitStore,
+    ) -> Result<(), GpuError> {
         let (gpu, w) = (self.cx.gpu, self.cx.w);
+        let stream = gpu.stream();
+        let d = self.d;
         let stacks = layer_card_stacks(w, layer)?;
         let forced = self.forced_picks(slot)?;
         let s = &mut *self.s;
@@ -2296,27 +2486,67 @@ impl<'a> Walk<'a> {
             Some((ids, ws)) => (ids, ws),
             None => (s.route.ids(), s.route.weights()),
         };
-        let run = LegRun {
-            layer: slot,
-            stacks: &stacks,
-            normed: &s.fxn,
-            m: 1,
-            sel,
-            n_card: self.d.n_expert,
-            rule: self.act,
+        let down: &DeviceBuffer<f32> = if self.prequant {
+            // The fused launch wrote the normed row's q8_1 planes: the leg's other launches.
+            let front = s
+                .front
+                .as_mut()
+                .ok_or(GpuError::state(STEP, "the fused front's buffers"))?;
+            let quant = QuantRun {
+                layer: slot,
+                stacks: &stacks,
+                act: &front.act,
+                m: 1,
+                sel,
+                n_card: d.n_expert,
+                rule: self.act,
+            };
+            self.k
+                .leg
+                .enqueue_rows_quantized(gpu, &mut s.leg, &quant, &mut front.down)?;
+            &front.down
+        } else {
+            let run = LegRun {
+                layer: slot,
+                stacks: &stacks,
+                normed: &s.fxn,
+                m: 1,
+                sel,
+                n_card: d.n_expert,
+                rule: self.act,
+            };
+            self.k.leg.enqueue(gpu, &mut s.leg, &run, None)?;
+            s.leg.down()
         };
-        self.k.leg.enqueue(
-            gpu,
-            &mut s.leg,
-            &run,
-            Some(LegSum {
+        let inp = if self.banked { &s.attn_out } else { &s.ffn_inp };
+        self.k.tail.enqueue_card_acc_conv(
+            stream,
+            CardAccConvArgs {
+                down,
                 w: weights,
+                sel,
+                n_card: d.n_expert,
+                n: d.n,
+                conv: TailConvArgs {
+                    ring: d.ring,
+                    ch: d.ch,
+                    base: d.bases[3],
+                    scale: conv_scale(d.taps, false),
+                    weights: w.f32_buf(STEP, &layer.convs[3])?,
+                    pos: &self.step_in.pos,
+                    state: &mut store.conv,
+                },
+                inp,
+                fault: gpu.layer_sink(slot)?,
                 acc: &mut s.moe,
-            }),
+                conv_out: &mut s.ffn_out,
+                y: &mut s.x,
+            },
         )
     }
 
-    /// The feed-forward block's back: the post conv of the routed sum, the stream's sum.
+    /// The feed-forward block's back where the host tier made the routed sum: its post conv and
+    /// the stream's sum.
     fn ffn_back(
         &mut self,
         slot: usize,
@@ -2330,7 +2560,7 @@ impl<'a> Walk<'a> {
         self.k.conv.enqueue(
             stream,
             ConvResArgs {
-                ring: Ring::new(d.taps),
+                ring: d.ring,
                 d: d.n,
                 base: d.bases[3],
                 ch: d.ch,

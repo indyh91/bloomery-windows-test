@@ -14,16 +14,19 @@
 //!    pass's core visit;
 //! 2. the q path (q, relative and gate rows in one launch, the sink rows in
 //!    another) and the k and v paths, each normed on load by its gain;
-//! 3. the k and v short convs (a windowless visit's taps from its own rows),
-//!    then the clips, the value norm and the cache append;
+//! 3. the k and v short convs (a windowless visit's taps from its own rows)
+//!    and, in the same launch, the clips, the value norm and the cache append;
 //! 4. the rel-bias attention, its output gate, `wo` and the post-conv; at a
 //!    block boundary the stream row closes as a block and the post-conv's
-//!    output is the next row's stream, else it adds into the stream;
-//! 5. the FFN's mix, its loop message, its norm and the router, which leaves
-//!    its picks' ids and weights on the card;
+//!    output is the next row's stream, else the post-conv's launch adds its
+//!    output into the stream;
+//! 5. the FFN's mix, its loop message, and the router, which norms its input
+//!    (the experts' input too) and leaves its picks' ids and weights on the
+//!    card;
 //! 6. every pick's gate·up rows in one launch and its down rows in another,
 //!    each slot reading its expert's id there (the route weight folded into
-//!    the down's scale), their sum, the post-conv and its add.
+//!    the down's scale), then one launch of their sum, the post-conv and its
+//!    add into the stream.
 //!
 //! A pass the loop runs again ends by adding its blocks past its first and
 //! its stream into its own message bank, on the card, and the next pass
@@ -40,16 +43,19 @@ use bloomery_device::{Buffer, DeviceError, Elems, Stream, Window};
 
 use super::arena::{Arena, LayerBufs, Scratch};
 use super::check::{CONV_CHANNELS, Checked, EPS, VisitPlan};
+use super::clock::Trace;
+use super::count::Kind;
 use super::session::{Inputs, Routes, SessionError, Tap, TapSink, refuse};
 use crate::buffer::MetalBuffer;
 use crate::device::MetalDevice;
-use crate::encode::ComputeEncoder;
+use crate::encode::{ComputeEncoder, EncodeCount};
 use crate::fault::MetalFaultWord;
 use crate::kernels::{
-    BiasRowsParams, CombineParams, ConvResParams, HEAD_SIMD_GROUPS, HeadParams, Kernels, LoadNorm,
-    LoopControlParams, MatvecParams, Mode, NormRowsParams, Nvfp4Params, OutGateParams,
-    QkClipParams, RelFlashParams, ResMixParams, RouterSigmoidParams, SegParams, Segment,
-    SituParams, segments_for_window,
+    BiasRowsParams, CombineConvJoinParams, ConvResJoinParams, ConvResParams, HEAD_SIMD_GROUPS,
+    HeadParams, Kernels, KvConvParams, LoadNorm, LoopControlParams, MatvecParams, Mode,
+    Nvfp4Params, OutGateParams, QkClipConvParams, QkClipParams, RelFlashParams, ResMixParams,
+    RouterSigmoidNormParams, RouterSigmoidParams, SegParams, Segment, SituParams, TailConv,
+    segments_for_window,
 };
 use crate::stream::{MetalStream, Recording};
 
@@ -93,6 +99,8 @@ pub struct Walk<'a> {
     pub a: &'a mut Arena,
     pub k: &'a Kernels,
     pub stream: &'a MetalStream,
+    /// The step clock's record of the token, when the clock runs.
+    pub trace: Option<&'a mut Trace>,
 }
 
 /// `len` elements of `b` from `at`.
@@ -182,11 +190,14 @@ impl Walk<'_> {
         mut taps: Option<TapSink<'_>>,
         mut routes: Option<Routes<'_>>,
         mut inputs: Option<Inputs<'_>>,
-    ) -> Result<u32, SessionError> {
+    ) -> Result<(u32, EncodeCount), SessionError> {
         if inputs.is_some() && taps.is_none() {
             return Err(refuse(
                 "a step whose visits start from given rows reads every visit back",
             ));
+        }
+        if let Some(t) = self.trace.as_deref_mut() {
+            t.begin();
         }
         let h0 = self.embed(id)?;
         if let Some(t) = taps.as_mut() {
@@ -201,6 +212,8 @@ impl Walk<'_> {
         let split = taps.is_some() || routes.is_some();
         let mut banks = 0usize;
         let mut passes = 0usize;
+        // What every command buffer of the token encoded, summed.
+        let mut count = EncodeCount::default();
         let mut tr = stream.begin()?.open_token_encoder()?;
         for (vi, v) in self.c.visits.iter().enumerate() {
             // The tapped walk settled every buffer before this visit.
@@ -212,7 +225,8 @@ impl Walk<'_> {
                 banks += 1;
             }
             if split {
-                let (rec, _) = tr.finish();
+                let (rec, encoded) = tr.finish();
+                count += encoded;
                 self.flush(rec)?;
                 if let Some(t) = taps.as_mut() {
                     self.front_taps(vi, v, banks, t)?;
@@ -230,7 +244,8 @@ impl Walk<'_> {
                 tr.encoder(|enc| self.message_end(enc, banks, passes))?;
             }
             if let Some(t) = taps.as_mut() {
-                let (rec, _) = tr.finish();
+                let (rec, encoded) = tr.finish();
+                count += encoded;
                 self.flush(rec)?;
                 self.back_taps(vi, banks, t)?;
                 tr = stream.begin()?.open_token_encoder()?;
@@ -238,9 +253,14 @@ impl Walk<'_> {
                 // The card runs the token's first visits while the host
                 // encodes the rest: the chunk signals the token boundary at
                 // its end, and the next chunk's encoder waits for it.
-                let (rec, _) = tr.finish();
+                let (rec, encoded) = tr.finish();
+                count += encoded;
+                let stamps = self.trace.as_ref().map(|_| rec.stamps());
                 // The token's closing sync reads every chunk's failure.
                 drop(stream.submit_signalled(rec)?);
+                if let (Some(t), Some(stamps)) = (self.trace.as_deref_mut(), stamps) {
+                    t.committed(stamps);
+                }
                 tr = stream.begin()?.open_token_encoder()?;
             }
             if v.pass_end {
@@ -252,15 +272,50 @@ impl Walk<'_> {
             self.start_from(f, self.c.visits.len(), banks)?;
         }
         tr.encoder(|enc| self.head(enc, banks))?;
-        let (rec, _) = tr.finish();
-        self.flush(rec)?;
+        let (rec, encoded) = tr.finish();
+        count += encoded;
+        let stamps = self.trace.as_ref().map(|_| rec.stamps());
+        stream.submit(rec)?;
+        if let (Some(t), Some(stamps)) = (self.trace.as_deref_mut(), stamps) {
+            t.committed(stamps);
+        }
+        stream.sync()?;
+        if let Some(t) = self.trace.as_deref_mut() {
+            t.woke();
+        }
         let mut pick = [0u32];
         self.a
             .scratch
             .step_id
             .pages()
             .read_at(Elems(0), &mut pick)?;
-        Ok(pick[0])
+        Ok((pick[0], count))
+    }
+
+    /// Every visit's groups and the head's on one encoder, in the order
+    /// [`Walk::token`] encodes them (a plain step's, whose command buffers
+    /// end between visits): the profile's walk, which holds all but one
+    /// group back from Metal and runs the host side whole.
+    pub(super) fn encode_visits(
+        &mut self,
+        enc: &mut ComputeEncoder<'_>,
+        pos: u32,
+    ) -> Result<(), SessionError> {
+        let mut banks = 0usize;
+        let mut passes = 0usize;
+        for (vi, v) in self.c.visits.iter().enumerate() {
+            self.front(enc, vi, v, banks, pos, passes)?;
+            if v.boundary {
+                banks += 1;
+            }
+            self.experts(enc, vi, v, banks, pos)?;
+            if v.pass_end {
+                self.message_end(enc, banks, passes)?;
+                banks = self.c.prelude_blocks;
+                passes += 1;
+            }
+        }
+        self.head(enc, banks)
     }
 
     /// The bank's rows and the stream visit `vi` (the head at the visit
@@ -355,6 +410,7 @@ impl Walk<'_> {
         let stream_at = banks * n;
         // 1. The attention's inputs: its mix and the loop's messages, which
         // read nothing the other writes, then the controllers.
+        enc.tag(Kind::Mix);
         let mut inputs = [Src::Rows(stream_at); 3];
         let mut mixed = false;
         if let (Some((_, nq)), Some(query)) = (&p.attn_query, &lb.attn_query) {
@@ -424,11 +480,13 @@ impl Walk<'_> {
         if v.message {
             // The three attention modules' down rows together, then their
             // merges together.
+            enc.tag(Kind::LoopDown);
             for (i, input) in inputs.iter().enumerate() {
                 k.loop_control_down(enc, &controller(c, lb, sc, *input, i, faults, layer)?)?;
             }
             // Hazard: the down rows, the merges' input.
             enc.memory_barrier();
+            enc.tag(Kind::LoopMerge);
             for (i, input) in inputs.iter_mut().enumerate() {
                 k.loop_control_merge(enc, &controller(c, lb, sc, *input, i, faults, layer)?)?;
                 *input = Src::Xin(i * n);
@@ -464,6 +522,7 @@ impl Walk<'_> {
                 out_offset: Q_ROWS + REL_ROWS,
             },
         ];
+        enc.tag(Kind::Proj);
         k.matvec_seg(
             enc,
             SegParams {
@@ -541,58 +600,50 @@ impl Walk<'_> {
         }
         // Hazard: the k and v rows and their taps, the convs' inputs.
         enc.memory_barrier();
-        // 3. The k and v convs, then the clips and the append.
+        // 3. The k and v convs run in the tail of the clips and the append,
+        // one launch.
         let rows = c.plane_rows(v.windowed);
-        for (base, w, x, taps_buf, y) in [
-            (BASE_K, &lb.convs[0], &sc.k_raw, &sc.k_taps, &mut sc.k),
-            (BASE_V, &lb.convs[1], &sc.v_raw, &sc.v_taps, &mut sc.v),
-        ] {
-            k.conv_res(
-                enc,
-                ConvResParams {
-                    d: KV_ROWS,
-                    taps: c.taps,
-                    heads: if v.windowed { 0 } else { TAP_HEADS },
-                    rows: c.taps - 1,
-                    ch: CONV_CHANNELS,
-                    base,
-                    m: 1,
-                    pos,
-                    x: x.whole()?,
-                    w: w.whole()?,
-                    dyn_taps: (!v.windowed).then(|| taps_buf.whole()).transpose()?,
-                    y: y.whole_mut()?,
-                    ring: vb.ring.whole_mut()?,
-                    faults,
-                    layer,
-                },
-            )?;
-        }
-        // Hazard: the convs' k and v rows, which the clips norm and append.
-        enc.memory_barrier();
+        enc.tag(Kind::QkClip);
         let (q, r) = sc
             .qrg
             .window_mut(Elems(0), Elems(Q_ROWS + REL_ROWS))?
             .split_at(Elems(Q_ROWS))?;
-        k.qk_clip_append(
+        k.qk_clip_conv_append(
             enc,
-            QkClipParams {
-                q,
-                k: sc.k.whole_mut()?,
-                v: sc.v.whole_mut()?,
-                r,
-                gq: lb.q_clip.whole()?,
-                gr: lb.rel_clip.whole()?,
-                cache_k: vb.cache_k.whole_mut()?,
-                cache_v: vb.cache_v.whole_mut()?,
-                ctx: rows,
-                pos: pos % rows as u32,
-                v_eps: EPS,
-                qk_thresh: c.qk_clip,
-                r_thresh: c.rel_clip,
-                tau: if v.windowed { 1.0 } else { tau(c, pos) },
-                faults,
-                layer,
+            QkClipConvParams {
+                clip: QkClipParams {
+                    q,
+                    k: sc.k.whole_mut()?,
+                    v: sc.v.whole_mut()?,
+                    r,
+                    gq: lb.q_clip.whole()?,
+                    gr: lb.rel_clip.whole()?,
+                    cache_k: vb.cache_k.whole_mut()?,
+                    cache_v: vb.cache_v.whole_mut()?,
+                    ctx: rows,
+                    pos: pos % rows as u32,
+                    v_eps: EPS,
+                    qk_thresh: c.qk_clip,
+                    r_thresh: c.rel_clip,
+                    tau: if v.windowed { 1.0 } else { tau(c, pos) },
+                    faults,
+                    layer,
+                },
+                conv: KvConvParams {
+                    k_raw: sc.k_raw.whole()?,
+                    v_raw: sc.v_raw.whole()?,
+                    wk: lb.convs[0].whole()?,
+                    wv: lb.convs[1].whole()?,
+                    dyn_k: (!v.windowed).then(|| sc.k_taps.whole()).transpose()?,
+                    dyn_v: (!v.windowed).then(|| sc.v_taps.whole()).transpose()?,
+                    taps: c.taps,
+                    ring: vb.ring.whole_mut()?,
+                    ring_rows: c.taps - 1,
+                    ch: CONV_CHANNELS,
+                    base_k: BASE_K,
+                    base_v: BASE_V,
+                    pos,
+                },
             },
         )?;
         // Hazard: the clipped q and relative rows and the cache's new row.
@@ -602,6 +653,7 @@ impl Walk<'_> {
         let segments = segments_for_window(pos + 1, window) as usize;
         let parts = crate::kernels::rel_partials_len(segments)
             .ok_or_else(|| refuse("the attention's partials overflow"))?;
+        enc.tag(Kind::Flash);
         k.rel_flash(
             enc,
             RelFlashParams {
@@ -625,6 +677,7 @@ impl Walk<'_> {
         )?;
         // Hazard: the attention's output, the gate's input.
         enc.memory_barrier();
+        enc.tag(Kind::Gate);
         k.out_gate(
             enc,
             OutGateParams {
@@ -638,6 +691,7 @@ impl Walk<'_> {
         )?;
         // Hazard: the gated rows, wo's input.
         enc.memory_barrier();
+        enc.tag(Kind::Wo);
         k.matvec(
             enc,
             MatvecParams {
@@ -654,43 +708,53 @@ impl Walk<'_> {
         enc.memory_barrier();
         // At a boundary the stream row closes as a block and the post-conv's
         // output is the residual, the next row's stream.
-        let y = if v.boundary {
-            sc.rows.window_mut(Elems(stream_at + n), Elems(n))?
-        } else {
-            sc.ac.whole_mut()?
-        };
-        k.conv_res(
-            enc,
-            ConvResParams {
-                d: n,
-                taps: c.taps,
-                heads: 0,
-                rows: c.taps - 1,
-                ch: CONV_CHANNELS,
-                base: BASE_ATTN,
-                m: 1,
-                pos,
-                x: sc.ao.whole()?,
-                w: lb.convs[2].whole()?,
-                dyn_taps: None,
-                y,
-                ring: vb.ring.whole_mut()?,
-                faults,
-                layer,
-            },
-        )?;
-        // Hazard: the post-conv's row, the stream's add (or, at a boundary,
-        // the new stream row the FFN's mix reads).
-        enc.memory_barrier();
-        if !v.boundary {
-            k.bias_rows(
+        enc.tag(Kind::ConvAttn);
+        if v.boundary {
+            // The stream row closes as a block and the post-conv's output is
+            // the residual, the next row's stream.
+            k.conv_res(
                 enc,
-                BiasRowsParams {
-                    rows: 1,
+                ConvResParams {
+                    d: n,
+                    taps: c.taps,
+                    heads: 0,
+                    rows: c.taps - 1,
+                    ch: CONV_CHANNELS,
+                    base: BASE_ATTN,
+                    m: 1,
+                    pos,
+                    x: sc.ao.whole()?,
+                    w: lb.convs[2].whole()?,
+                    dyn_taps: None,
+                    y: sc.rows.window_mut(Elems(stream_at + n), Elems(n))?,
+                    ring: vb.ring.whole_mut()?,
+                    faults,
+                    layer,
+                },
+            )?;
+            // Hazard: the post-conv's row, the new stream row the FFN's mix
+            // reads.
+            enc.memory_barrier();
+        } else {
+            // The post-conv's output adds into the stream in the same launch.
+            k.conv_res_join(
+                enc,
+                ConvResJoinParams {
                     cols: n,
-                    y: sc.rows.window_mut(Elems(stream_at), Elems(n))?,
-                    y_stride: n,
-                    bias: sc.ac.whole()?,
+                    x: sc.ao.whole()?,
+                    conv: TailConv {
+                        w: lb.convs[2].whole()?,
+                        taps: c.taps,
+                        ring: vb.ring.whole_mut()?,
+                        ring_rows: c.taps - 1,
+                        ch: CONV_CHANNELS,
+                        base: BASE_ATTN,
+                        pos,
+                    },
+                    y: sc.ac.whole_mut()?,
+                    stream: sc.rows.window_mut(Elems(stream_at), Elems(n))?,
+                    faults,
+                    layer,
                 },
             )?;
             // Hazard: the stream row, the FFN's mix's input.
@@ -699,6 +763,7 @@ impl Walk<'_> {
         // 5. The FFN's mix, its message, its norm and the router.
         let banks = banks + usize::from(v.boundary);
         let stream_at = banks * n;
+        enc.tag(Kind::FfnMix);
         k.res_mix(
             enc,
             ResMixParams {
@@ -720,6 +785,7 @@ impl Walk<'_> {
         // Hazard: the FFN's mix, its controller's (or its norm's) input.
         enc.memory_barrier();
         let ffn_in = if v.message {
+            enc.tag(Kind::LoopFfn);
             let [down, gain, forget] = &lb.controllers[3];
             k.loop_control(
                 enc,
@@ -745,39 +811,29 @@ impl Walk<'_> {
         } else {
             &sc.fmix
         };
-        k.norm_rows(
+        // The norm runs in the router's front: its row is the experts' input.
+        enc.tag(Kind::Router);
+        k.router_sigmoid_norm(
             enc,
-            NormRowsParams {
-                rows: 1,
-                cols: n,
-                x: ffn_in.whole()?,
-                x_stride: n,
+            RouterSigmoidNormParams {
+                router: RouterSigmoidParams {
+                    k: n,
+                    top_k: c.top_k,
+                    rows: lb.router.whole()?,
+                    x: ffn_in.whole()?,
+                    bias: lb.router_bias.whole()?,
+                    partials: sc.router_partials.whole_mut()?,
+                    ticket: sc.ticket.whole_mut()?,
+                    logits: sc.router_logits.whole_mut()?,
+                    ids: sc.route_ids.whole_mut()?,
+                    weights: sc.route_weights.whole_mut()?,
+                    scale: c.route_scale,
+                    faults,
+                    layer,
+                },
                 gain: lb.ffn_norm.whole()?,
-                y: sc.fnorm.whole_mut()?,
-                y_stride: n,
+                normed: sc.fnorm.whole_mut()?,
                 eps: c.rms_eps,
-                fault: faults,
-                layer,
-            },
-        )?;
-        // Hazard: the normed row, the router's input.
-        enc.memory_barrier();
-        k.router_sigmoid(
-            enc,
-            RouterSigmoidParams {
-                k: n,
-                top_k: c.top_k,
-                rows: lb.router.whole()?,
-                x: sc.fnorm.whole()?,
-                bias: lb.router_bias.whole()?,
-                partials: sc.router_partials.whole_mut()?,
-                ticket: sc.ticket.whole_mut()?,
-                logits: sc.router_logits.whole_mut()?,
-                ids: sc.route_ids.whole_mut()?,
-                weights: sc.route_weights.whole_mut()?,
-                scale: c.route_scale,
-                faults,
-                layer,
             },
         )?;
         Ok(())
@@ -810,6 +866,7 @@ impl Walk<'_> {
         // slots' inputs.
         enc.memory_barrier();
         // Every slot's gate rows first, then every slot's up rows.
+        enc.tag(Kind::GateUp);
         k.nvfp4_matvec(
             enc,
             Nvfp4Params {
@@ -830,6 +887,7 @@ impl Walk<'_> {
         )?;
         // Hazard: the slots' gate and up rows, the activation's input.
         enc.memory_barrier();
+        enc.tag(Kind::Pair);
         k.pair_situ(
             enc,
             SituParams {
@@ -845,6 +903,7 @@ impl Walk<'_> {
         )?;
         // Hazard: the slots' activations, the downs' inputs.
         enc.memory_barrier();
+        enc.tag(Kind::Down);
         k.nvfp4_matvec(
             enc,
             Nvfp4Params {
@@ -865,52 +924,29 @@ impl Walk<'_> {
         )?;
         // Hazard: the slots' weighted rows, the combine's input.
         enc.memory_barrier();
-        k.combine_rows(
+        // The sum, the post-conv of it and the stream's add, one launch.
+        enc.tag(Kind::Combine);
+        k.combine_conv_join(
             enc,
-            CombineParams {
-                rows: 1,
-                per_row: slots,
+            CombineConvJoinParams {
                 cols: n,
+                slots,
                 y: sc.down.whole()?,
-                y_rows: slots,
                 y_stride: n,
-                inv: sc.slots.whole()?,
                 x: sc.moe.window_mut(Elems(vi * n), Elems(n))?,
-                x_stride: n,
-            },
-        )?;
-        // Hazard: the visit's expert sum, the post-conv's input.
-        enc.memory_barrier();
-        k.conv_res(
-            enc,
-            ConvResParams {
-                d: n,
-                taps: c.taps,
-                heads: 0,
-                rows: c.taps - 1,
-                ch: CONV_CHANNELS,
-                base: BASE_FFN,
-                m: 1,
-                pos,
-                x: win(&sc.moe, vi * n, n)?,
-                w: lb.convs[3].whole()?,
-                dyn_taps: None,
-                y: sc.moe_conv.whole_mut()?,
-                ring: visits[vi].ring.whole_mut()?,
+                conv: TailConv {
+                    w: lb.convs[3].whole()?,
+                    taps: c.taps,
+                    ring: visits[vi].ring.whole_mut()?,
+                    ring_rows: c.taps - 1,
+                    ch: CONV_CHANNELS,
+                    base: BASE_FFN,
+                    pos,
+                },
+                conv_out: sc.moe_conv.whole_mut()?,
+                stream: sc.rows.window_mut(Elems(banks * n), Elems(n))?,
                 faults,
                 layer,
-            },
-        )?;
-        // Hazard: the post-conv's row, the stream's add.
-        enc.memory_barrier();
-        k.bias_rows(
-            enc,
-            BiasRowsParams {
-                rows: 1,
-                cols: n,
-                y: sc.rows.window_mut(Elems(banks * n), Elems(n))?,
-                y_stride: n,
-                bias: sc.moe_conv.whole()?,
             },
         )?;
         // Hazard: the stream row, the next visit's (or the head's) input.
@@ -935,6 +971,7 @@ impl Walk<'_> {
             )));
         }
         let sc = &mut self.a.scratch;
+        enc.tag(Kind::MsgEnd);
         k.bias_rows(
             enc,
             BiasRowsParams {
@@ -965,6 +1002,7 @@ impl Walk<'_> {
         } = &mut *self.a;
         let faults: &MetalFaultWord = faults;
         let layer = c.visits.len() as u32;
+        enc.tag(Kind::HeadMix);
         k.res_mix(
             enc,
             ResMixParams {
@@ -986,6 +1024,7 @@ impl Walk<'_> {
             },
         )?;
         enc.memory_barrier();
+        enc.tag(Kind::Head);
         k.head(
             enc,
             HeadParams {

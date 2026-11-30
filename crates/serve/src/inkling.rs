@@ -47,6 +47,29 @@ pub const TEXT: &str = "<|content_text|>";
 pub const TOOL_JSON: &str = "<|content_invoke_tool_json|>";
 /// Closes every block.
 pub const END: &str = "<|end_message|>";
+/// A header and a text block's opener: the template's own start of an assistant turn that is only
+/// text. A prompt that ends with it leaves the model inside its answer block, so it writes no
+/// thinking ([`InklingScan::in_answer`]); this is the generation prompt of a request for no
+/// thinking.
+pub const ANSWER: &str = "<|message_model|><|content_text|>";
+
+/// What ends a generation whose prompt ended with [`ANSWER`]: the model opening a thinking block
+/// or another text block after the answer block closed. A request for no thinking has its answer
+/// in that block, so a block of either kind after it is the model going on past its answer
+/// (thinking it was asked not to do, or the answer again); the text block's text would join the
+/// answer's in `content` and the thinking block's leak as `reasoning_content`. A call block after
+/// the answer is the turn's own and runs on.
+#[must_use]
+pub fn after_answer_stops() -> [String; 2] {
+    [format!("{HEADER}{THINK}"), format!("{HEADER}{TEXT}")]
+}
+
+/// Whether `word` is one of [`after_answer_stops`]: a stop the server set, not one the client
+/// sent.
+#[must_use]
+pub fn is_after_answer_stop(word: &str) -> bool {
+    after_answer_stops().iter().any(|s| s == word)
+}
 
 /// A generation whose block markup does not parse. `index` counts calls in the generation from 0.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -129,6 +152,14 @@ impl InklingScan {
             buf: String::new(),
             calls: 0,
         }
+    }
+
+    /// The scan of a generation whose prompt ended with [`ANSWER`]: the model is already inside a
+    /// text block, so its first text is the block's and the block's end closes it.
+    #[must_use]
+    pub fn in_answer(mut self) -> Self {
+        self.state = State::Text;
+        self
     }
 
     /// The scan of a request that asks for no tool call (no tools, or `tool_choice: "none"`): the

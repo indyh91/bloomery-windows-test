@@ -24,6 +24,11 @@
 //! After the last visit the head's mix runs over the rows and the head over the last row, so the
 //! call's argmax and logits are the last position's, the first decode step's input.
 //!
+//! A wide verify ([`rows`], [`GpuModel::step_wide`]) is this walk over a window of 9 to
+//! [`place::WIDE_VERIFY_ROWS`] rows ending in the head over every row ([`Tail::Wide`]): the pass's
+//! kernels throughout, so each row's argmax is the one the same ids keep through
+//! [`GpuModel::prompt_pass_scored`].
+//!
 //! A block draft's taps ([`GpuModel::set_draft_taps`]) are laid over the rows as the step's walk
 //! lays them ([`super::Walk`]): the rows entering each tapped visit, and the final normed row of
 //! every row, which [`GpuModel::prompt_pass_tapped`] hands the draft as each pass ends.
@@ -32,7 +37,8 @@
 //! epilogue, the controllers' rows forms, the router's rows, the output gate), and the prompt
 //! kernels' elsewhere: the wide projections read q8 blocks of 32 where the step's gemv reads the
 //! f32 row, the prefill flash sums its keys in its own tiles, and the route GEMMs read q8 blocks
-//! of 32 where the step's leg reads q8_1 at one scale a 128 values.
+//! of 32 where the step's leg reads q8_1 at one scale a 128 values — an NVFP4 stack's read the
+//! native FP4 planes beside those blocks ([`Rows`]), on a build that has the native product.
 //!
 //! The buffers are [`place::pass_bytes`] at the load's rows, the plan's reserve; the load refuses
 //! by name a pass that takes more. A placed load's side buffers ([`PlacedPass`]) sit beside them,
@@ -59,14 +65,15 @@ use super::{
     MSG_K, MSG_Q, MSG_V, Placed, WHAT, conv_scale, head_logits, layer_card_stacks, q8_site,
     tap_widths,
 };
-use crate::arch::hybrid::{Site, WideCx, project_wide};
+use crate::arch::hybrid::{Site, WideCx, WideGroup, project_wide_groups, project_wide_on};
 use crate::attn_res::{AttnResKernels, AttnResNormedArgs};
-use crate::attn_res_step::AttnResStepKernels;
+use crate::attn_res_step::{AttnResStepKernels, MixStepScratch};
 use crate::card_leg::{LegStacks, RouteIo};
 use crate::card_slots::{CardAcc, CardSlotKernels};
 use crate::draft_taps::{DraftTaps, TapRowsSink};
 use crate::fault::FaultSink;
 use crate::gemm::{GemmKernels, GemmRoute, RouteSet};
+use crate::graph::Branch;
 use crate::head::Head;
 use crate::host::BatchLeg;
 use crate::host::placed::{PlacedHost, PlacedSide};
@@ -87,7 +94,7 @@ use crate::site::{self, SiteTy, WideActs, WideKernels};
 use crate::tensor::{Window, WindowMut, copy_row};
 use crate::weights::Weights;
 use crate::{DeviceBufferRaw, Gpu, GpuError};
-use chain::linear::Ring;
+use bloomery_levers::Ink2PassAct;
 use cuda_core::{CudaStream, DeviceBuffer};
 use gguf::Split;
 use model::arch::inkling2::hparams::{Hparams, Loop};
@@ -105,6 +112,24 @@ use rows::StepMix;
 const CALL: &str = "inkling2 prompt pass";
 /// The message mix's rows: q, ffn, k and v.
 const MSGS: usize = 4;
+
+/// Rows up to which a pass is a few-block grid on every launch (a wide GEMM's grid is a block a
+/// row tile and a column tile): the 170-SM card is mostly idle, so a visit's sibling projections
+/// run on side streams, each launch's latency under the longest one's instead of in a chain, and
+/// its mixes run the step's launch pair (two launches for up to two mixes) instead of one launch
+/// a mix.
+const SMALL_ROWS: usize = place::SMALL_PASS_ROWS;
+
+/// Rows up to which a pass's controllers run the step's pair instead of the rows form
+/// ([`crate::loop_control`]: a block a row, bit-identical to the rows form, gate clauses 5 and 6): the
+/// rows form's down launch is one block a module on one SM, the step's pair re-reads each weight
+/// a row, so it wins to 16 rows and loses by 32.
+const STEP_CTRL_ROWS: usize = 16;
+
+/// Side streams a small pass's sibling projections fork onto: a windowless visit's three inputs
+/// project together, eight sites (q, the relative rows, the sinks and the gate; k and its taps; v
+/// and its taps); the first, and any past these, run on the engine stream.
+const SIDE_STREAMS: usize = 7;
 
 /// The prompt pass's shape for `hp` over `file`'s site types ([`place::pass_shape`]).
 pub(super) fn shape_of(hp: &Hparams, file: &Split) -> Result<PassShape, GpuError> {
@@ -177,6 +202,10 @@ struct Bufs {
     n_keys: DeviceBuffer<u32>,
     picks: DeviceBuffer<u32>,
     wide_n: WideActs,
+    /// The model-width forms of a small pass's second and third inputs ([`SMALL_ROWS`] columns):
+    /// a visit that projects three inputs quantizes each into its own, so their GEMMs run side by
+    /// side.
+    side_n: [WideActs; 2],
     wide_q: WideActs,
     dense: GemmRoute,
     /// The routed rows' inputs in the gate·up's form and the SwiGLU rows in the down's.
@@ -215,6 +244,14 @@ impl Bufs {
         } else {
             None
         };
+        let side = || {
+            WideActs::new(
+                stream,
+                WideActs::wants_of(inner).without_f32(),
+                rows.min(SMALL_ROWS),
+                n,
+            )
+        };
         Ok(Bufs {
             x: z(rn)?,
             mix: [z(rn)?, z(rn)?, z(rn)?],
@@ -250,12 +287,13 @@ impl Bufs {
             n_keys: w(rows)?,
             picks: w(slots)?,
             wide_n: WideActs::new(stream, WideActs::wants_of(inner).without_f32(), rows, n)?,
+            side_n: [side()?, side()?],
             wide_q: WideActs::new(stream, WideActs::wants_of(outer).without_f32(), rows, q)?,
             dense: GemmRoute::new(stream, rows, 1)?,
-            x_rows: Rows::new(stream, rows, n, s.forms.gate_up32)?,
+            x_rows: Rows::new(stream, rows, n, (s.forms.gate_up32, s.gate_up_nvfp4))?,
             g: z(slots * s.ff)?,
             u: z(slots * s.ff)?,
-            h_rows: Rows::new(stream, slots, s.ff, s.forms.down32)?,
+            h_rows: Rows::new(stream, slots, s.ff, (s.forms.down32, s.down_nvfp4))?,
             route: GemmRoute::new(stream, slots, s.n_expert)?,
         })
     }
@@ -313,6 +351,7 @@ impl Bufs {
                 .map(|b| b.num_bytes())
                 .sum::<usize>()
             + self.wide_n.bytes()
+            + self.side_n.iter().map(WideActs::bytes).sum::<usize>()
             + self.wide_q.bytes()
             + self.dense.bytes()
             + self.x_rows.bytes()
@@ -336,12 +375,16 @@ pub(super) struct Pass {
     k: PassKernels,
     b: Bufs,
     forced: Option<PassForced>,
+    /// The side streams of a small pass's sibling projections ([`SMALL_ROWS`]).
+    branches: Vec<Branch>,
 }
 
 impl Pass {
     /// The pass of shape `s` at `rows` rows over `layers`' sites, its routed rows in the form the
-    /// stacks' route GEMMs read ([`PassShape::forms`]). Load-time only. Refused by name: buffers
-    /// past the formula's bytes.
+    /// stacks' route GEMMs read ([`PassShape::forms`]), the native FP4 planes beside the 32-value
+    /// form of a role whose stacks are NVFP4 ([`PassShape::gate_up_nvfp4`],
+    /// [`PassShape::down_nvfp4`]). Load-time only. Refused by name: buffers past the formula's
+    /// bytes.
     pub(super) fn new(
         gpu: &Gpu,
         (s, rows): (&PassShape, usize),
@@ -358,7 +401,7 @@ impl Pass {
         let outer: Vec<SiteTy> = layers.iter().map(|l| l.o.ty).collect();
         let b = Bufs::new(gpu.stream(), s, rows, (&inner, &outer))?;
         let made = b.bytes();
-        let formula = place::pass_bytes(s, rows);
+        let formula = place::pass_bytes(s, rows, crate::NATIVE_FP4);
         if u64::try_from(made).map_or(true, |m| m > formula) {
             return Err(GpuError::shape(
                 WHAT,
@@ -378,12 +421,23 @@ impl Pass {
             },
             b,
             forced: None,
+            branches: (0..SIDE_STREAMS)
+                .map(|_| Branch::new(gpu.stream_handle()))
+                .collect::<Result<_, _>>()?,
         })
     }
 
     /// Device bytes the pass's buffers take.
     pub(super) fn bytes(&self) -> usize {
         self.made
+    }
+
+    /// The rows the routed GEMMs read from the next pass on: where a role's stacks are NVFP4 and
+    /// the build has the native product, `act` names whether the role reads the FP4 planes or the
+    /// q8 blocks beside them ([`GemmAct32::set_native`]). A pass starts at `full`.
+    pub(super) fn set_act(&mut self, act: Ink2PassAct) {
+        self.b.x_rows.set_native(act.gate_up());
+        self.b.h_rows.set_native(act.down());
     }
 }
 
@@ -675,12 +729,20 @@ impl Body {
             k: pk,
             b,
             forced,
+            branches,
             ..
         } = pass
             .as_mut()
             .ok_or(GpuError::state(WHAT, "a load with the pass's buffers"))?;
-        let (forced, verify) = match &tail {
-            Tail::Pass { at, .. } => (forced.as_ref().map(|f| (f, at.first)), None),
+        let (forced, verify, step_mix) = match &tail {
+            Tail::Pass { at, .. } => (
+                forced.as_ref().map(|f| (f, at.first)),
+                None,
+                small_pass_mix(verify, m),
+            ),
+            // A wide verify is a prompt pass: its kernels are the pass's, so each row is the
+            // row the same call through `prompt_pass_scored` keeps.
+            Tail::Wide(_) => (None, None, small_pass_mix(verify, m)),
             Tail::Verify => (
                 None,
                 Some(
@@ -688,6 +750,7 @@ impl Body {
                         .as_mut()
                         .ok_or(GpuError::state(WHAT, "a whole-card load"))?,
                 ),
+                None,
             ),
         };
         let mut r = RowWalk {
@@ -698,6 +761,12 @@ impl Body {
             b,
             forced,
             verify,
+            step_mix,
+            branches: if m <= SMALL_ROWS {
+                &mut branches[..]
+            } else {
+                &mut []
+            },
             draft: draft.as_mut(),
             d: *d,
             m,
@@ -833,6 +902,7 @@ impl Body {
                     t.enter(gpu.stream(), i, x, m)?;
                 }
             }
+            Tail::Wide(tokens) => r.finish_wide((visits.len(), &s.pad), head, logits, tokens)?,
             Tail::Verify => {
                 r.finish_rows((visits.len(), &s.pad), head, logits)?;
                 // The verify's head holds every row: its normed rows are the tap's.
@@ -848,13 +918,24 @@ impl Body {
 }
 
 /// What a walk over rows ends with: a prompt pass's head over its kept rows and, on the call's
-/// last pass, its last row; or a verify's head over every row ([`rows`]).
+/// last pass, its last row; a verify's head over every row ([`rows`]); or a wide verify's head over
+/// every row of a pass, in groups of the head's rows, its argmax ids pushed in row order
+/// ([`crate::model::WideRows`]).
 enum Tail<'t, 'c> {
     Pass {
         at: &'t PassAt<'c>,
         kept: &'t mut Vec<Vec<f32>>,
     },
     Verify,
+    Wide(&'t mut Vec<u32>),
+}
+
+/// The step's mix scratch a pass of `m` rows runs its mixes on (the step's launch pair), which a
+/// small pass ([`SMALL_ROWS`]) does and a larger one does not.
+fn small_pass_mix(verify: &mut Option<rows::VerifyBufs>, m: usize) -> Option<&mut MixStepScratch> {
+    (m <= SMALL_ROWS)
+        .then(|| verify.as_mut().map(|v| &mut v.mix))
+        .flatten()
 }
 
 /// A hosted layer's buffers beside the pass's own ([`PlacedPass`]): the places of the visit's slots,
@@ -974,6 +1055,12 @@ struct RowWalk<'a> {
     forced: Option<(&'a PassForced, usize)>,
     /// A verify's own buffers; none on a prompt pass.
     verify: Option<&'a mut rows::VerifyBufs>,
+    /// The side streams the sibling projections fork onto; empty past [`SMALL_ROWS`] rows.
+    branches: &'a mut [Branch],
+    /// The statistics a small prompt pass's mixes run the step's launch pair on
+    /// ([`MixAt::mix_step`]); none on a verify (its own, [`rows::VerifyBufs`]) and past
+    /// [`SMALL_ROWS`] rows.
+    step_mix: Option<&'a mut MixStepScratch>,
     /// A block draft's taps ([`GpuModel::set_draft_taps`]), laid as the step's walk lays them;
     /// none on a load with no taps set (a placed one carries none).
     draft: Option<&'a mut DraftTaps>,
@@ -1247,6 +1334,7 @@ impl<'a> RowWalk<'a> {
             pos,
             n_keys,
             wide_n,
+            side_n,
             wide_q,
             dense,
             o,
@@ -1255,7 +1343,12 @@ impl<'a> RowWalk<'a> {
             ..
         } = &mut *self.b;
         // The message mixes (q, ffn, k, v) over the bank, then the attention mix's queries: the
-        // pass's entry a query a launch; a verify the step's pair, a query a job (rows.rs).
+        // step's pair (a query a job) on a verify and on a small pass, else a query a launch
+        // (rows.rs).
+        let mut scratch = match self.verify.as_deref_mut() {
+            Some(v) => Some(&mut v.mix),
+            None => self.step_mix.as_deref_mut(),
+        };
         if let Some(c) = ctrl {
             let LoopRows {
                 msg: msgs,
@@ -1265,16 +1358,16 @@ impl<'a> RowWalk<'a> {
             } = lp
                 .as_mut()
                 .ok_or(GpuError::state(CALL, "a looped trunk's message rows"))?;
-            if let Some(v) = self.verify.as_deref_mut() {
+            if let Some(sc) = scratch.as_deref_mut() {
                 let [mq, mf, mk, mv] = &mut *msgs;
                 let (bank, last, table) = (&*msg_bank, &*bank_last, &c.queries);
                 mx.mix_step((
-                    &mut v.mix,
+                    &mut *sc,
                     StepMix::new((bank, n_msg), last, (table, MSG_Q), mq),
                     Some(StepMix::new((bank, n_msg), last, (table, MSG_FFN), mf)),
                 ))?;
                 mx.mix_step((
-                    &mut v.mix,
+                    &mut *sc,
                     StepMix::new((bank, n_msg), last, (table, MSG_K), mk),
                     Some(StepMix::new((bank, n_msg), last, (table, MSG_V), mv)),
                 ))?;
@@ -1286,17 +1379,17 @@ impl<'a> RowWalk<'a> {
         }
         if let Some((query, nq)) = &layer.attn_query {
             let queries = w.f32_buf(CALL, query)?;
-            if let Some(v) = self.verify.as_deref_mut() {
+            if let Some(sc) = scratch {
                 let [y0, y1, y2] = &mut *mix;
                 let (bank, cur, table) = (&*banks, &*x, queries);
                 mx.mix_step((
-                    &mut v.mix,
+                    &mut *sc,
                     StepMix::new((bank, pushed), cur, (table, 0), y0),
                     (*nq > 1).then(|| StepMix::new((bank, pushed), cur, (table, 1), y1)),
                 ))?;
                 if *nq > 2 {
                     mx.mix_step((
-                        &mut v.mix,
+                        &mut *sc,
                         StepMix::new((bank, pushed), cur, (table, 2), y2),
                         None,
                     ))?;
@@ -1348,7 +1441,7 @@ impl<'a> RowWalk<'a> {
                 };
                 let [y0, y1, y2] = &mut *xn;
                 let modules = [args(0)?, args(1)?, args(2)?];
-                if self.verify.is_some() {
+                if self.verify.is_some() || m <= STEP_CTRL_ROWS {
                     // The step's pair at the rows (rows.rs): a block one row's.
                     k.ctrl.enqueue_attn(stream, modules, h, [y0, y1, y2])?;
                 } else {
@@ -1469,15 +1562,68 @@ impl<'a> RowWalk<'a> {
             if n_in == 1 {
                 qs.extend(ks);
                 qs.extend(vs);
-                project_wide(&wc, (wide_n, dense), slot, &normed[0], &mut qs)?;
+                project_wide_on(
+                    &wc,
+                    (wide_n, dense),
+                    slot,
+                    &normed[0],
+                    &mut qs,
+                    &mut *self.branches,
+                )?;
+            } else if !self.branches.is_empty() {
+                let [wide_k, wide_v] = &mut *side_n;
+                project_wide_groups(
+                    &wc,
+                    dense,
+                    slot,
+                    &mut [
+                        WideGroup {
+                            acts: &mut *wide_n,
+                            x: &normed[0],
+                            sites: &mut qs,
+                        },
+                        WideGroup {
+                            acts: wide_k,
+                            x: &normed[1],
+                            sites: &mut ks,
+                        },
+                        WideGroup {
+                            acts: wide_v,
+                            x: &normed[2],
+                            sites: &mut vs,
+                        },
+                    ],
+                    &mut *self.branches,
+                )?;
             } else {
-                project_wide(&wc, (wide_n, dense), slot, &normed[0], &mut qs)?;
-                project_wide(&wc, (wide_n, dense), slot, &normed[1], &mut ks)?;
-                project_wide(&wc, (wide_n, dense), slot, &normed[2], &mut vs)?;
+                project_wide_on(
+                    &wc,
+                    (wide_n, dense),
+                    slot,
+                    &normed[0],
+                    &mut qs,
+                    &mut *self.branches,
+                )?;
+                project_wide_on(
+                    &wc,
+                    (wide_n, dense),
+                    slot,
+                    &normed[1],
+                    &mut ks,
+                    &mut *self.branches,
+                )?;
+                project_wide_on(
+                    &wc,
+                    (wide_n, dense),
+                    slot,
+                    &normed[2],
+                    &mut vs,
+                    &mut *self.branches,
+                )?;
             }
         }
         // The k and v short convs over the rows on the visit's ring.
-        let ring = Ring::new(d.taps);
+        let ring = d.ring;
         let (heads, dynamic) = if layer.windowed {
             (0, false)
         } else {
@@ -1604,12 +1750,13 @@ impl<'a> RowWalk<'a> {
         if self.verify.is_some() {
             site::gemv(gpu, &k.g32, (layer.o.ty, w, &layer.o.name), gated, m, o)?;
         } else {
-            project_wide(
+            project_wide_on(
                 &wc,
                 (wide_q, dense),
                 slot,
                 gated,
                 &mut [(&layer.o, n, &mut *o)],
+                &mut *self.branches,
             )?;
         }
         k.conv.enqueue(
@@ -1666,9 +1813,13 @@ impl<'a> RowWalk<'a> {
         } = &mut *self.b;
         let cur = if self.banked { &*attn_out } else { &*ffn_inp };
         let query = w.f32_buf(CALL, &layer.ffn_query)?;
-        if let Some(v) = self.verify.as_deref_mut() {
+        let scratch = match self.verify.as_deref_mut() {
+            Some(v) => Some(&mut v.mix),
+            None => self.step_mix.as_deref_mut(),
+        };
+        if let Some(sc) = scratch {
             mx.mix_step((
-                &mut v.mix,
+                sc,
                 StepMix::new((&*banks, self.pushed), cur, (query, 0), fmix),
                 None,
             ))?;
@@ -1695,7 +1846,7 @@ impl<'a> RowWalk<'a> {
                 };
                 // A verify the step's pair at the rows (rows.rs), a block one row's; the pass's the
                 // rows form.
-                if self.verify.is_some() {
+                if self.verify.is_some() || m <= STEP_CTRL_ROWS {
                     k.ctrl.enqueue(stream, control, h, moe)?;
                 } else {
                     k.ctrl.enqueue_rows(stream, control, h, moe)?;
@@ -1736,7 +1887,8 @@ impl<'a> RowWalk<'a> {
 
     /// The feed-forward block's shadow over the rows: the routed rows on the grouped route GEMM
     /// over the card's stacks (every expert resident, so a pick's id is its place) — the table,
-    /// the rows in q8 blocks of 32, gate·up, SiTU, down — and the card sum of each row's slots.
+    /// the rows in q8 blocks of 32 (the native FP4 planes beside them for an NVFP4 stack),
+    /// gate·up, SiTU, down — and the card sum of each row's slots.
     fn ffn_shadow(&mut self, slot: usize, layer: &Layer) -> Result<(), GpuError> {
         if self.verify.is_some() {
             return self.shadow_rows(slot, layer);
@@ -1858,8 +2010,9 @@ impl<'a> RowWalk<'a> {
 
     /// A hosted layer's card share over the rows, under the host's serve: the route table built
     /// through the stored layer `l`'s slot-map row (the host's slots get no tile), the rows in q8
-    /// blocks of 32, gate·up, SiTU, down, and the card sum of the slots the places put on the card,
-    /// in slot order, into `ffn_out`. The layer holds experts on the card.
+    /// blocks of 32 (the native FP4 planes beside them for an NVFP4 stack), gate·up, SiTU, down,
+    /// and the card sum of the slots the places put on the card, in slot order, into `ffn_out`.
+    /// The layer holds experts on the card.
     fn hosted_shadow(
         &mut self,
         slot: usize,
@@ -1958,7 +2111,7 @@ impl<'a> RowWalk<'a> {
         self.k.conv.enqueue(
             stream,
             ConvResArgs {
-                ring: Ring::new(d.taps),
+                ring: d.ring,
                 d: d.n,
                 base: d.bases[3],
                 ch: d.ch,

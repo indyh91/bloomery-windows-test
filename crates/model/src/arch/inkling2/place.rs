@@ -38,6 +38,9 @@ pub struct Inputs {
     pub spec: ModelSpec,
     /// The trunk's stores, a visit a slot ([`KvLayout::of_visits`]).
     pub kv: KvLayout,
+    /// The wide verify window the stores are counted for and a body opened from these inputs
+    /// builds its conv rings for ([`Inputs::with_verify_window`]); `None` the captured verify's.
+    pub verify_window: Option<WideVerify>,
 }
 
 impl Inputs {
@@ -52,6 +55,25 @@ impl Inputs {
             model: read.tensors,
             spec: read.spec,
             kv,
+            verify_window: None,
+        })
+    }
+
+    /// The same inputs with the trunk's conv state counted at the ring a body builds for the
+    /// verify window `window` ([`KvLayout::of_visits_with_pass`]), and the body opened from them
+    /// building that ring: `taps − 1 + window.rows()` rows a visit where the inputs of
+    /// [`Inputs::describe`] count the reach alone. The window's one other consumer is the body's
+    /// own open ([`WideVerify`]).
+    ///
+    /// # Errors
+    ///
+    /// A layer whose stores [`KvLayout::of`] does not size, by layer.
+    pub fn with_verify_window(self, window: WideVerify) -> Result<Inputs, PlacementError> {
+        let kv = KvLayout::of_visits_with_pass(&self.spec, Some(window.rows()))?;
+        Ok(Inputs {
+            kv,
+            verify_window: Some(window),
+            ..self
         })
     }
 
@@ -89,15 +111,17 @@ impl Inputs {
     /// [`Program::Inkling2Body`], each stack by its own type, so a fused gate·up stack plans whole)
     /// through the expert rule, the dense tensors where their roles say, the visits' stores on the
     /// cards that run their layers, and the prompt pass's buffers kept beside them on every card
-    /// ([`Inputs::pass_reserve`]).
+    /// ([`Inputs::pass_reserve`] at `native_fp4`, whether the build carries the native FP4
+    /// products).
     pub fn plan<'a>(
         &'a self,
         machine: &'a Machine,
         ctx_max: u64,
         levers: &PlanLevers,
+        native_fp4: bool,
     ) -> Result<Plan<'a>, PlacementError> {
         let rule = routed_rule(Program::Inkling2Body);
-        let reserve = self.pass_reserve(ctx_max)?;
+        let reserve = self.pass_reserve(ctx_max, native_fp4)?;
         plan_routed_reserving(
             &self.model,
             machine,
@@ -109,10 +133,11 @@ impl Inputs {
         )
     }
 
-    /// The card bytes of the prompt pass a load at `ctx_max` positions makes: [`pass_bytes`] of
-    /// the file's [`pass_shape`] at [`pass_rows`]. A site tensor missing or of a type no site
-    /// entry runs is refused by name.
-    pub fn pass_reserve(&self, ctx_max: u64) -> Result<u64, PlacementError> {
+    /// The card bytes of the prompt pass a load at `ctx_max` positions makes on a build that
+    /// carries the native FP4 products or not (`native_fp4`): [`pass_bytes`] of the file's
+    /// [`pass_shape`] at [`pass_rows`]. A site tensor missing or of a type no site entry runs is
+    /// refused by name.
+    pub fn pass_reserve(&self, ctx_max: u64, native_fp4: bool) -> Result<u64, PlacementError> {
         let shape = pass_shape(&self.hp, |name| {
             self.model
                 .tensors
@@ -121,7 +146,7 @@ impl Inputs {
                 .map(|t| t.ty)
         })?;
         let ctx = usize::try_from(ctx_max).unwrap_or(usize::MAX);
-        Ok(pass_bytes(&shape, pass_rows(ctx)))
+        Ok(pass_bytes(&shape, pass_rows(ctx), native_fp4))
     }
 }
 
@@ -199,6 +224,12 @@ pub struct PassShape {
     /// The forms the route GEMMs read the routed rows in, over every layer's stacks: a role's
     /// 32-value form where every layer's type reads it, else the grouped GEMM's.
     pub forms: RingForms,
+    /// Whether a layer's stack of the role is NVFP4 (the gate and up:
+    /// `ffn_gate_up_exps`, the down: `ffn_down_exps`): the 32-value form then holds the native
+    /// FP4 planes beside its q8 blocks, and the pass's route GEMMs take the native FP4 product
+    /// over them on a build that has it.
+    pub gate_up_nvfp4: bool,
+    pub down_nvfp4: bool,
 }
 
 /// The shape of `hp`'s prompt pass, its site types read by name through `ty_of` (the plan's
@@ -227,6 +258,7 @@ pub fn pass_shape(
         }
     };
     let mut forms = RingForms::BLOCKS32;
+    let (mut gate_up_nvfp4, mut down_nvfp4) = (false, false);
     for l in 0..hp.n_layer {
         let blk = |s: &str| format!("blk.{l}.{s}");
         let mut sites = vec![
@@ -246,14 +278,16 @@ pub fn pass_shape(
         }
         add(&mut outer, ty(blk("attn_output.weight"))?);
         let (fused, down) = (names::ffn_gate_up_exps(l), blk("ffn_down_exps.weight"));
-        let f =
-            RingForms::of(ty(fused.clone())?, ty(down)?).ok_or_else(|| PlacementError::Tensor {
-                name: fused,
-                detail: "is of a type no route GEMM reads: the prompt pass's experts run there"
-                    .to_string(),
-            })?;
+        let (gate_up_ty, down_ty) = (ty(fused.clone())?, ty(down)?);
+        let f = RingForms::of(gate_up_ty, down_ty).ok_or_else(|| PlacementError::Tensor {
+            name: fused,
+            detail: "is of a type no route GEMM reads: the prompt pass's experts run there"
+                .to_string(),
+        })?;
         forms.gate_up32 &= f.gate_up32;
         forms.down32 &= f.down32;
+        gate_up_nvfp4 |= gate_up_ty == GgmlType::NVFP4;
+        down_nvfp4 |= down_ty == GgmlType::NVFP4;
     }
     Ok(PassShape {
         n: hp.n_embd,
@@ -271,7 +305,76 @@ pub fn pass_shape(
         inner,
         outer,
         forms,
+        gate_up_nvfp4,
+        down_nvfp4,
     })
+}
+
+/// Bytes of one native FP4 column of `k` values beside a 32-value column ([`pass_bytes`]'s
+/// expert term, the planes `GemmAct32::new_routed` holds on a build with the native FP4
+/// products): a code nibble a value (`k / 8` words), a scale word a 64-value step (`k / 64`
+/// words) and the column's f32 scale. A width that is no multiple of 64 makes no native form.
+fn native_fp4_col_bytes(k: usize) -> usize {
+    if k.is_multiple_of(64) {
+        k / 2 + k / 16 + size_of::<f32>()
+    } else {
+        0
+    }
+}
+
+/// Rows up to which a prompt pass is a few-block grid on every launch (a wide GEMM's grid is a
+/// block a row tile and a column tile): its sibling projections run on side streams, the second
+/// and third inputs of a three-input visit hold forms of their own for that many columns
+/// ([`pass_bytes`]), and its mixes run the step's launch pair.
+pub const SMALL_PASS_ROWS: usize = 32;
+
+/// The widest verify window the body's conv rings can be built for, in rows: a window walked as a
+/// small pass ([`SMALL_PASS_ROWS`]), the regime its launches are few-block grids in, and the
+/// widest `BLOOMERY_RECALL_WIDE` word.
+pub const WIDE_VERIFY_ROWS: usize = 32;
+const _: () = assert!(WIDE_VERIFY_ROWS <= SMALL_PASS_ROWS);
+const _: () = assert!(WIDE_VERIFY_ROWS > runtime::stores::PASS_ROWS);
+const _: () = assert!(WIDE_VERIFY_ROWS == bloomery_levers::RECALL_WIDE_MAX);
+
+/// A verify window wider than the captured verify's [`runtime::stores::PASS_ROWS`] rows and at
+/// most [`WIDE_VERIFY_ROWS`]: the datum a body's conv rings and the plan's count of them are built
+/// for. The one place a width is checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WideVerify(usize);
+
+/// A verify window the body's conv rings cannot be built for: `rows` is not more than the captured
+/// verify's rows and at most [`WIDE_VERIFY_ROWS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "a verify window of {rows} rows: the conv rings are built for a window of more than the \
+     captured verify's {captured} rows and at most {most}",
+    captured = runtime::stores::PASS_ROWS,
+    most = WIDE_VERIFY_ROWS
+)]
+pub struct WideVerifyError {
+    /// The rows asked.
+    pub rows: usize,
+}
+
+impl WideVerify {
+    /// The window of `rows` rows.
+    ///
+    /// # Errors
+    ///
+    /// A width the body's conv rings cannot be built for ([`WideVerifyError`]).
+    pub const fn new(rows: usize) -> Result<WideVerify, WideVerifyError> {
+        if rows > runtime::stores::PASS_ROWS && rows <= WIDE_VERIFY_ROWS {
+            Ok(WideVerify(rows))
+        } else {
+            Err(WideVerifyError { rows })
+        }
+    }
+
+    /// The window's rows.
+    #[must_use]
+    pub const fn rows(self) -> usize {
+        self.0
+    }
 }
 
 /// The card bytes of the buffers of a prompt pass of `rows` rows over `s`, four bytes a value:
@@ -293,15 +396,19 @@ pub fn pass_shape(
 /// - u32 words: the ids, the positions, the live key counts, the ring slots, the first position
 ///   word and the router's picks (`n_used` a row);
 /// - the forms: the wide forms of the model's and the attention's site widths
-///   ([`wide_act_bytes`] of their types), the one-expert route table
-///   ([`place_hybrid::route_bytes`]) and the route block's buffers over the experts
+///   ([`wide_act_bytes`] of their types) and, twice more at [`SMALL_PASS_ROWS`] columns or the
+///   pass's rows if fewer, the model-width forms of a small pass's second and third inputs, the
+///   one-expert route table
+///   ([`place_hybrid::route_bytes`]), the route block's buffers over the experts
 ///   ([`place_hybrid::ring_pass_bytes_in`] over every expert: the rows' and the slots' forms,
-///   the gate and up rows, the route table).
+///   the gate and up rows, the route table) and, on a build that carries the native FP4 products
+///   (`native_fp4`), where a role's stacks are NVFP4 in the 32-value form, the native FP4 planes
+///   beside that form ([`native_fp4_col_bytes`]).
 ///
 /// The one formula of those bytes: the plan reserves them ([`Inputs::pass_reserve`]) and the load
 /// refuses a pass that makes more.
 #[must_use]
-pub fn pass_bytes(s: &PassShape, rows: usize) -> u64 {
+pub fn pass_bytes(s: &PassShape, rows: usize, native_fp4: bool) -> u64 {
     let (f, u) = (size_of::<f32>(), size_of::<u32>());
     let looped = usize::from(s.looped);
     let q = s.n_head * s.head;
@@ -321,10 +428,21 @@ pub fn pass_bytes(s: &PassShape, rows: usize) -> u64 {
             + s.n_used * s.n);
     let u32s = rows * (4 + s.n_used) + 1;
     let (cols, n, q64) = (rows as u64, s.n as u64, q as u64);
+    let small = cols.min(SMALL_PASS_ROWS as u64);
     let wide = wide_act_bytes(s.inner.iter().copied(), cols, n)
+        + 2 * wide_act_bytes(s.inner.iter().copied(), small, n)
         + wide_act_bytes(s.outer.iter().copied(), cols, q64);
     let route = place_hybrid::route_bytes(rows);
-    let experts = place_hybrid::ring_pass_bytes_in(rows, s.n_used, s.n, s.ff, s.n_expert, s.forms);
+    let native = |cols: usize, k: usize, on: bool| {
+        if native_fp4 && on {
+            cols * native_fp4_col_bytes(k)
+        } else {
+            0
+        }
+    };
+    let experts = place_hybrid::ring_pass_bytes_in(rows, s.n_used, s.n, s.ff, s.n_expert, s.forms)
+        + native(rows, s.n, s.forms.gate_up32 && s.gate_up_nvfp4)
+        + native(rows * s.n_used, s.ff, s.forms.down32 && s.down_nvfp4);
     (f32s * f + u32s * u + route + experts) as u64 + wide
 }
 
@@ -334,7 +452,9 @@ mod tests {
 
     use super::super::hparams::Loop;
     use super::super::hparams::tests::{keys, tensors};
-    use super::{Inputs, PassShape, banks_of, pass_bytes};
+    use super::{
+        Inputs, PassShape, WIDE_VERIFY_ROWS, WideVerify, WideVerifyError, banks_of, pass_bytes,
+    };
     use crate::arch::place_hybrid::RingForms;
     use crate::arch::synthetic::{V, header_shaped};
     use crate::placement::{KvBytes, PlacementError, PlanLevers, workstation};
@@ -446,7 +566,7 @@ mod tests {
         let inputs = typed_inputs("inkling2-place-plan");
         let machine = workstation::plan_gate(6);
         let plan = inputs
-            .plan(&machine, 64, &PlanLevers::default())
+            .plan(&machine, 64, &PlanLevers::default(), true)
             .expect("the gate machine plans the file");
         let experts = inputs.model.experts;
         assert!(
@@ -459,6 +579,67 @@ mod tests {
             Err(PlacementError::Unimplemented(items)) => assert!(!items.is_empty()),
             other => panic!("{other:?}, not the coverage refusal"),
         }
+    }
+
+    /// A wide verify window is more rows than the captured verify's 8 and at most
+    /// [`WIDE_VERIFY_ROWS`], and a width outside that is refused by name, with the bounds. The
+    /// lever's own words, 24 and 32, are inside it. Mutants: the lower bound at `>=` (8 passes), the
+    /// upper bound left open (33 passes).
+    #[test]
+    fn a_wide_verify_window_is_checked_where_it_is_made() {
+        assert_eq!(WIDE_VERIFY_ROWS, 32);
+        for rows in [9, 24, 32] {
+            assert_eq!(WideVerify::new(rows).map(WideVerify::rows), Ok(rows));
+        }
+        for rows in [0, 1, 8, 33, 512] {
+            let err =
+                WideVerify::new(rows).expect_err("outside the window the rings are built for");
+            assert_eq!(err, WideVerifyError { rows });
+            let text = err.to_string();
+            assert!(
+                text.contains(&format!("a verify window of {rows} rows"))
+                    && text.contains("more than the captured verify's 8 rows")
+                    && text.contains("at most 32"),
+                "{text}"
+            );
+        }
+    }
+
+    /// The plan of a file under a wide verify window counts the ring the body builds for it: each
+    /// of the small header's 10 visits (the core's two layers three each, the other four one)
+    /// holds `192 · (3 + 32) · 4` = 26,880 B of conv ring at 32 rows, where the reach's count is
+    /// `192 · 3 · 4` = 2,304 B [derived: 192 = 2·32 + 2·64 channels], so the cards' cache term
+    /// grows by 10 · 24,576 = 245,760 B and by nothing else, and the inputs remember the window
+    /// the body is to build for. The unasked inputs count what they always did and name no window.
+    /// Mutants: the plan counting the 8-row ring (`192 · 11 · 4`, 8,448 B a visit) grows the term
+    /// by 61,440 B, 184,320 B short of the 245,760 at 32 rows; the window ignored leaves it
+    /// unmoved.
+    #[test]
+    fn the_plan_counts_the_ring_of_a_wide_verify_window() {
+        let machine = workstation::plan_gate(6);
+        let kv_bytes = |inputs: &Inputs| {
+            inputs
+                .plan(&machine, 64, &PlanLevers::default(), true)
+                .expect("the gate machine plans the file")
+                .cards[0]
+                .kv_bytes
+        };
+        let base = typed_inputs("inkling2-place-wide-base");
+        assert_eq!(base.verify_window, None);
+        let window = WideVerify::new(32).expect("32 rows is a wide window");
+        let wide = typed_inputs("inkling2-place-wide")
+            .with_verify_window(window)
+            .expect("the trunk is sized");
+        assert_eq!(wide.verify_window, Some(window));
+        assert_eq!(wide.kv.layer_bytes(2, 64), 3 * (64 * 128 + 26_880));
+        assert_eq!(wide.kv.layer_bytes(1, 64), 64 * 128 + 26_880);
+        assert_eq!(kv_bytes(&wide) - kv_bytes(&base), 10 * (26_880 - 2_304));
+        assert_eq!(10 * (26_880 - 2_304), 245_760);
+        assert_eq!(
+            10 * (8_448 - 2_304),
+            61_440,
+            "what the 8-row ring would add"
+        );
     }
 
     /// The Mini's walk banks at most four blocks (the stem's, the prelude's pass's two, the
@@ -483,7 +664,12 @@ mod tests {
     /// 3,072, 1,474,560 + 1,966,080 (the BF16 sites read the f32 rows), the one-expert table of
     /// 512 slots 4 x (512 + 2 x 9 + 2 + 512) = 4,176, the route block over 4,096 slots of 128
     /// experts 1,474,560 + 2 x 4 x 4,096 x 1,152 + 4,096 x 1,440 + 4 x (4,096 + 2 x 192 + 2) =
-    /// 45,139,464: 258,393,692 B in all. Mutant: a model row left out moves it by 4,718,592.
+    /// 45,139,464: 258,393,692 B on a build without the native FP4 products. The Mini's experts
+    /// are NVFP4, so on a build with them the planes stand beside the route block's forms: a
+    /// column of 2,304 values 1,152 B of codes, 144 of block scales and 4; of 1,152 values 576,
+    /// 72 and 4; 512 x 1,300 + 4,096 x 652 = 3,336,192 B: 261,729,884 B. Mutant: a model row
+    /// left out moves both by 4,718,592; the native planes left out, or a file whose experts are
+    /// not NVFP4 counted with them, the one figure by 3,336,192.
     #[test]
     fn the_mini_pass_is_its_buffers() {
         let mini = PassShape {
@@ -502,15 +688,31 @@ mod tests {
             inner: vec![GgmlType::Q8_0, GgmlType::BF16],
             outer: vec![GgmlType::Q8_0],
             forms: RingForms::BLOCKS32,
+            gate_up_nvfp4: true,
+            down_nvfp4: true,
         };
         let f32s =
             512 * (29 * 2304 + 4 * 3072 + 4 * 1024 + 384 + 24 + 64 + 2 + 192 + 128 + 8 + 18_432);
         assert_eq!(f32s, 512 * 102_434);
-        let forms = 3_440_640 + 4_176 + 45_139_464;
+        // The two small-pass input forms: 32 columns of 2,304 values at 1.25 B a value, twice.
+        let small = 2 * 32 * 2_304 * 5 / 4;
+        assert_eq!(small, 184_320);
+        let forms = 3_440_640 + small + 4_176 + 45_139_464;
         assert_eq!(
-            pass_bytes(&mini, 512),
+            pass_bytes(&mini, 512, false),
             4 * (f32s + 512 * 12 + 1) as u64 + forms
         );
-        assert_eq!(pass_bytes(&mini, 512), 258_393_692);
+        // PIN(2026-11-28): the small pass's two input forms joined the formula (258_393_692 + 184_320).
+        assert_eq!(pass_bytes(&mini, 512, false), 258_578_012);
+        assert_eq!(
+            pass_bytes(&mini, 512, true),
+            258_578_012 + 512 * 1_300 + 4_096 * 652
+        );
+        let q8 = PassShape {
+            gate_up_nvfp4: false,
+            down_nvfp4: false,
+            ..mini
+        };
+        assert_eq!(pass_bytes(&q8, 512, true), pass_bytes(&q8, 512, false));
     }
 }

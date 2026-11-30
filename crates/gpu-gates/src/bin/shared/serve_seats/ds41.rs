@@ -173,7 +173,7 @@
 //! whose card's placement row holds its resident bytes as the class `draft`.
 //! Both drafts' arms of every one of these calls, the draft word and the
 //! slot rule are `served`'s, the serve seats' one owner of the draft; the
-//! lookup's context (`drafted::Lookups`, one a slot) is rebuilt from the V4.1
+//! lookup's context (`drafted::HistoryDrafts`, one a slot) is rebuilt from the V4.1
 //! body's token history when it falls behind the target.
 //!
 //! The prompt cache under the DSpark draft: the draft keeps no state of its
@@ -477,7 +477,7 @@ fn slot_count(
     draft: Draft,
     traced: bool,
 ) -> Result<(NonZeroUsize, SlotsFrom), GateError> {
-    let (n, from) = match served::draft_slots(parallel, draft, true)? {
+    let (n, from) = match served::draft_slots(parallel, draft == Draft::Dspark, true)? {
         Some(decided) => decided,
         None => match parallel {
             Some(n) => (n, SlotsFrom::Flag),
@@ -1742,12 +1742,14 @@ impl Seat for V41 {
 
 /// The body's state failure as the server's kind: a refusal is the
 /// request's (a 400 or a 500 that keeps the server), a stream's error is the
-/// file's (`Io`), a card failure the model's, which ends it.
+/// file's (`Io`), a card failure the model's, which ends it, and so does a
+/// restore whose reset failed too.
 fn state_error(e: body::StateFail) -> StateError {
     match e {
         body::StateFail::Refused(e) => StateError::Format(e.to_string()),
         body::StateFail::Io(e) => StateError::Io(e),
         body::StateFail::Card(e) => StateError::Engine(EngineError(e.to_string())),
+        e @ body::StateFail::Reset { .. } => StateError::Engine(EngineError(e.to_string())),
     }
 }
 

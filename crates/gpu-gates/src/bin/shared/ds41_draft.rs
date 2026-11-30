@@ -42,12 +42,16 @@ impl Draft {
         Self::check_levers(levers)
     }
 
-    /// The draft word without record registration or model access.
+    /// The draft word without record registration or model access. The
+    /// recall word is read and refused by name ([`Draft::RECALL_REFUSED`]):
+    /// the seats that call this verify two rows a pass, and the draft that
+    /// serves it (the qwen3 and Inkling 2 seats') is theirs.
     pub fn check_levers(levers: &Levers) -> Result<Draft, GateError> {
-        const WORDS: [DraftWord; 2] = [DraftWord::Lookup, DraftWord::Dspark];
+        const WORDS: [DraftWord; 3] = [DraftWord::Lookup, DraftWord::Recall, DraftWord::Dspark];
         match levers.draft_word(&WORDS) {
             Ok(None) => Ok(Draft::Off),
             Ok(Some(DraftWord::Lookup)) => Ok(Draft::Lookup),
+            Ok(Some(DraftWord::Recall)) => Err(Draft::RECALL_REFUSED.into()),
             Ok(Some(_)) => Ok(Draft::Dspark),
             Err(e) => Err(format!(
                 "BLOOMERY_DRAFT is lookup, dspark or unset, not {:?}",
@@ -64,6 +68,11 @@ impl Draft {
             Draft::Dspark => "dspark",
         }
     }
+
+    /// What a seat that reads the draft word here says of the recall word
+    /// ([`Draft::check_levers`]): any of them, so it names none.
+    pub const RECALL_REFUSED: &'static str = "BLOOMERY_DRAFT=recall: this seat's pass verifies two \
+         rows and the recall draft's window is eight; serve lookup, dspark or no draft";
 }
 
 /// The DSpark draft of `file` (read by [`dspark::draft_hparams`]) on its
