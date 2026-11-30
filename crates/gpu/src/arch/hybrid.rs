@@ -30,6 +30,7 @@ use crate::flash::PlaneAppend;
 use crate::flash_gqa::{FlashGqaKernels, GROUP, GqaArgs, HEAD, partials_ms_len, partials_v_len};
 use crate::flash_gqa_prefill::{FlashGqaPrefill, GqaPrefillArgs};
 use crate::gemm::{Gemm32Kernels, GemmInput, GemmKernels, GemmRoute};
+use crate::graph::Branch;
 use crate::head::Head;
 use crate::linear::out_gate::{OutGateArgs, OutGateKernels};
 use crate::mamba2::{Mamba2Kernels, Mamba2Scratch, StepArgs};
@@ -1361,37 +1362,121 @@ pub fn wide_acts_at<'s>(
 /// one-expert table.
 pub fn project_wide(
     cx: &WideCx<'_>,
-    (acts, route): (&mut WideActs, &GemmRoute),
+    acts: (&mut WideActs, &GemmRoute),
     layer: usize,
     x: &DeviceBuffer<f32>,
     sites: &mut [(&Site, usize, &mut DeviceBuffer<f32>)],
 ) -> Result<(), GpuError> {
-    let Some(k) = sites.first().map(|s| s.0.k) else {
-        return Ok(());
-    };
-    if let Some(s) = sites.iter().find(|s| s.0.k != k) {
-        return Err(GpuError::shape(
-            cx.what,
-            format!(
-                "sites of one input read one width: {} reads {}, not {k}",
-                s.0.name, s.0.k
-            ),
-        ));
+    project_wide_on(cx, acts, layer, x, sites, &mut [])
+}
+
+/// [`project_wide`] with the sites after the first enqueued each on its own of `branches` and the
+/// rest, past the branches' count, on the engine stream: the sites read the one quantized input and
+/// write their own outputs, so they run side by side after the quantize, and the engine stream
+/// waits for every one before it returns. The bits are the serial call's (a site's GEMM is its
+/// own launch whatever stream it is on); the time of a small-grid call is its longest site, not
+/// their sum. No `branches` is the serial call.
+pub fn project_wide_on(
+    cx: &WideCx<'_>,
+    (acts, route): (&mut WideActs, &GemmRoute),
+    layer: usize,
+    x: &DeviceBuffer<f32>,
+    sites: &mut [(&Site, usize, &mut DeviceBuffer<f32>)],
+    branches: &mut [Branch],
+) -> Result<(), GpuError> {
+    project_wide_groups(
+        cx,
+        route,
+        layer,
+        &mut [WideGroup { acts, x, sites }],
+        branches,
+    )
+}
+
+/// One input of [`project_wide_groups`]: the rows `x`, the forms `acts` they are quantized into,
+/// and the sites that read them, each as [`project_wide`]'s.
+pub struct WideGroup<'a, 's, 'y> {
+    pub acts: &'a mut WideActs,
+    pub x: &'a DeviceBuffer<f32>,
+    pub sites: &'a mut [(&'s Site, usize, &'y mut DeviceBuffer<f32>)],
+}
+
+/// The projections of several inputs in one call: every group's rows are quantized first (each
+/// into its own `acts`, so no group's forms are overwritten under another's GEMMs), then every
+/// site is enqueued, the very first on the engine stream and each of the rest on its own of
+/// `branches`, any past their count on the engine stream, and the engine stream waits for all of
+/// them before it returns. As [`project_wide_on`] the bits are the serial calls': a site is its
+/// own launch whatever stream it is on and reads only its group's forms. The time of a call whose
+/// every launch is a few blocks is its longest site, not the sum of the groups'.
+pub fn project_wide_groups(
+    cx: &WideCx<'_>,
+    route: &GemmRoute,
+    layer: usize,
+    groups: &mut [WideGroup<'_, '_, '_>],
+    branches: &mut [Branch],
+) -> Result<(), GpuError> {
+    let (mut inputs, mut lists) = (Vec::new(), Vec::new());
+    for WideGroup { acts, x, sites } in groups.iter_mut() {
+        let Some(k) = sites.first().map(|s| s.0.k) else {
+            continue;
+        };
+        if let Some(s) = sites.iter().find(|s| s.0.k != k) {
+            return Err(GpuError::shape(
+                cx.what,
+                format!(
+                    "sites of one input read one width: {} reads {}, not {k}",
+                    s.0.name, s.0.k
+                ),
+            ));
+        }
+        let tys: Vec<SiteTy> = sites.iter().map(|s| s.0.ty).collect();
+        acts.quantize(cx.gpu, &cx.wk, cx.gpu.layer_sink(layer)?, x, cx.m, &tys)?;
+        inputs.push(acts.input(x));
+        lists.push(&mut **sites);
     }
-    let tys: Vec<SiteTy> = sites.iter().map(|s| s.0.ty).collect();
-    acts.quantize(cx.gpu, &cx.wk, cx.gpu.layer_sink(layer)?, x, cx.m, &tys)?;
-    let input = acts.input(x);
-    for (s, rows, y) in sites.iter_mut() {
+    let (mut forks, mut here) = (Vec::new(), Vec::new());
+    let mut spare = branches.iter_mut();
+    let mut first = true;
+    for (g, list) in lists.iter_mut().enumerate() {
+        for (s, rows, y) in list.iter_mut() {
+            let side = if std::mem::take(&mut first) {
+                None
+            } else {
+                spare.next()
+            };
+            let Some(branch) = side else {
+                here.push((g, s, rows, y));
+                continue;
+            };
+            let fork = branch.fork()?;
+            site::gemm_on(
+                fork.stream(),
+                cx.gpu,
+                &cx.wk,
+                (s.ty, cx.w, SiteWeight::Resident(&s.name)),
+                *rows,
+                &inputs[g],
+                (route, GemmInput::PerSlot),
+                cx.m,
+                y,
+            )?;
+            forks.push(fork);
+        }
+    }
+    for (g, s, rows, y) in here {
         site::gemm(
             cx.gpu,
             &cx.wk,
             (s.ty, cx.w, SiteWeight::Resident(&s.name)),
             *rows,
-            &input,
+            &inputs[g],
             (route, GemmInput::PerSlot),
             cx.m,
             y,
         )?;
+    }
+    for fork in forks {
+        fork.join()?;
     }
     Ok(())
 }

@@ -34,19 +34,20 @@ mod registry;
 use registry::REGISTRY;
 pub use registry::{
     AUTOTUNE, ELASTIC, INK2_DENSE, INK2_LOOPCD, INK2_LOOPCD_MAX, INK2_LOOPCD_PLACES,
-    INK2_LOOPCD_REF, INK2_PASSES, INK2_PASSES_MAX, PREPARE_Q8, REPLAY_POISON, ROUTE_CENSUS,
-    ROUTE_MASK, ROUTE_RESIDENT_BONUS, ROUTE_RESIDENT_BONUS_MAX, ROUTE_RESIDENT_BONUS_PLACES,
-    ROUTE_TOPK, ROUTE_TOPK_MAX, SCHEMAJUMP, SPLIT_WALK, XSTREAM,
+    INK2_LOOPCD_REF, INK2_PASS_ACT, INK2_PASSES, INK2_PASSES_MAX, METAL_MX8, PREPARE_Q8,
+    RECALL_WIDE, RECALL_WIDE_MAX, REPLAY_POISON, ROUTE_CENSUS, ROUTE_MASK, ROUTE_RESIDENT_BONUS,
+    ROUTE_RESIDENT_BONUS_MAX, ROUTE_RESIDENT_BONUS_PLACES, ROUTE_TOPK, ROUTE_TOPK_MAX, SCHEMAJUMP,
+    SPLIT_WALK, XSTREAM,
 };
 pub use registry::{
     CARD_BUDGET, CARD_DONTNEED, CARD_EXPERTS_CAP, CARD_MARGIN, CED, CHECK_FINITE, DRAFT,
     ENGRAM_HELPER, EXPERT_RANK, FORCE_IDS, GEN_SLOTS, GEN_SLOTS_MAX, HOST_LANES,
     HOST_LANES_DEFAULT, HOST_LOCK, HOST_POPULATE, HOST_ROOM, HOSTSTREAM, KV_FLOOR, KV_HOST,
     LANE_PREFETCH, LANE_PREFETCH_DEFAULT, MTP_DRAFT, MTP_HEAD_ROWS, MTP_WIDTH, MTP_WINDOWS,
-    NEED_HOOK, NVTIER_BYTES, NVTIER_EVICT, NVTIER_MEM, NVTIER_READ, PIN_MAIN, PREFILL, PREFILL_CUT,
-    PREFILL_CUT_MAX, PREFILL_GROUP, PREFILL_GROUP_DEFAULT, PREFILL_GROUP_MAX, QWEN3_KV,
-    QWEN38_EXPERTS, R8, RESIDENCY, ROUTE_TRACE, SCREEN, SPIN, STEP_STATS, THREADS, TIER_LINK,
-    TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
+    NEED_HOOK, NODE_LEND, NVTIER_BYTES, NVTIER_EVICT, NVTIER_MEM, NVTIER_READ, PIN_MAIN, PREFILL,
+    PREFILL_CUT, PREFILL_CUT_MAX, PREFILL_GROUP, PREFILL_GROUP_DEFAULT, PREFILL_GROUP_MAX,
+    QWEN3_KV, QWEN38_EXPERTS, R8, RESIDENCY, ROUTE_TRACE, SCREEN, SPIN, STEP_STATS, THREADS,
+    TIER_LINK, TIER_NODES, TP_NODES, WARM_PROFILE, WORD_OPS,
 };
 
 #[cfg(test)]
@@ -676,10 +677,65 @@ impl Phase {
     }
 }
 
+/// The words of `BLOOMERY_INK2_PASS_ACT`'s row: which of the Inkling 2 prompt pass's routed-expert
+/// GEMMs read FP4 rows where their stacks are NVFP4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ink2PassAct {
+    /// The gate·up and the down GEMMs.
+    Full,
+    /// The gate·up GEMM alone.
+    GateUp,
+    /// Neither: 8-bit rows throughout.
+    Exact,
+}
+
+impl Ink2PassAct {
+    /// Every word the row takes.
+    pub const ALL: [Ink2PassAct; 3] = [Ink2PassAct::Full, Ink2PassAct::GateUp, Ink2PassAct::Exact];
+
+    /// The word as the row spells it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Ink2PassAct::Full => "full",
+            Ink2PassAct::GateUp => "gate-up",
+            Ink2PassAct::Exact => "exact",
+        }
+    }
+
+    /// Whether the gate·up GEMM reads FP4 rows.
+    #[must_use]
+    pub fn gate_up(self) -> bool {
+        self != Ink2PassAct::Exact
+    }
+
+    /// Whether the down GEMM reads FP4 rows.
+    #[must_use]
+    pub fn down(self) -> bool {
+        self == Ink2PassAct::Full
+    }
+
+    fn of(word: &str) -> Ink2PassAct {
+        match word {
+            "full" => Ink2PassAct::Full,
+            "gate-up" => Ink2PassAct::GateUp,
+            "exact" => Ink2PassAct::Exact,
+            other => panic!("{INK2_PASS_ACT} holds {other:?}, a word its row does not take"),
+        }
+    }
+}
+
+impl std::fmt::Display for Ink2PassAct {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The words of `BLOOMERY_DRAFT`'s row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DraftWord {
     Lookup,
+    Recall,
     Dspark,
     Mtp,
     Off,
@@ -687,8 +743,9 @@ pub enum DraftWord {
 
 impl DraftWord {
     /// Every word the row takes.
-    pub const ALL: [DraftWord; 4] = [
+    pub const ALL: [DraftWord; 5] = [
         DraftWord::Lookup,
+        DraftWord::Recall,
         DraftWord::Dspark,
         DraftWord::Mtp,
         DraftWord::Off,
@@ -699,6 +756,7 @@ impl DraftWord {
     pub fn as_str(self) -> &'static str {
         match self {
             DraftWord::Lookup => "lookup",
+            DraftWord::Recall => "recall",
             DraftWord::Dspark => "dspark",
             DraftWord::Mtp => "mtp",
             DraftWord::Off => "off",
@@ -708,6 +766,7 @@ impl DraftWord {
     fn of(word: &str) -> DraftWord {
         match word {
             "lookup" => DraftWord::Lookup,
+            "recall" => DraftWord::Recall,
             "dspark" => DraftWord::Dspark,
             "mtp" => DraftWord::Mtp,
             "off" => DraftWord::Off,
@@ -1034,6 +1093,10 @@ pub(crate) enum Scope<'a> {
     /// How a card adds to its page words ([`word_ops`]), read where the
     /// owner of a card's words opens, below every binary's `main`.
     WordOps,
+    /// Whether the residency machine lends the experts homed on a tier
+    /// ([`node_lend`]), read where a placed load builds the machine, below
+    /// every binary's `main`.
+    NodeLend,
     /// The cards' budget ([`card_budget`]), read where a placement meets the
     /// census, below every binary's `main`, which still refuses it in a
     /// binary that does not act on it; and the cards' margin
@@ -1079,6 +1142,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
     let link = |name: &str| name == TIER_LINK;
     let nodes = |name: &str| name == TIER_NODES;
     let words = |name: &str| name == WORD_OPS;
+    let lend = |name: &str| name == NODE_LEND;
     let hook = |name: &str| name == NEED_HOOK;
     let margin = |name: &str| name == CARD_MARGIN;
     let mut entries = Vec::new();
@@ -1091,6 +1155,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
                     || link(row.name)
                     || nodes(row.name)
                     || words(row.name)
+                    || lend(row.name)
                     || hook(row.name)
                     || margin(row.name)
                     || acts_on.contains(&row.name)
@@ -1105,6 +1170,7 @@ pub(crate) fn reading(env: &[(OsString, OsString)], scope: Scope<'_>) -> Reading
             (Site::Parsed { .. }, Scope::TierLink) if link(row.name) => true,
             (Site::Parsed { .. }, Scope::TierNodes) if nodes(row.name) || link(row.name) => true,
             (Site::Parsed { .. }, Scope::WordOps) if words(row.name) => true,
+            (Site::Parsed { .. }, Scope::NodeLend) if lend(row.name) => true,
             (Site::Parsed { .. }, Scope::CardBudget)
                 if row.name == CARD_BUDGET || margin(row.name) =>
             {
@@ -1427,8 +1493,8 @@ impl Levers {
         self.flag(PIN_MAIN)
     }
 
-    /// `BLOOMERY_DRAFT`: the served draft, `lookup`, `dspark` or `mtp`; `None`
-    /// unset (the plain path).
+    /// `BLOOMERY_DRAFT`: the served draft, `lookup`, `recall`, `dspark` or `mtp`;
+    /// `None` unset (the plain path).
     #[must_use]
     pub fn draft(&self) -> Option<&'static str> {
         self.word(DRAFT)
@@ -1488,6 +1554,13 @@ impl Levers {
     #[must_use]
     pub fn mtp_width(&self) -> Option<&'static str> {
         self.word(MTP_WIDTH)
+    }
+
+    /// `BLOOMERY_METAL_MX8` as set, `quads` or `rows`; `None` unset, which an
+    /// Inkling 2 run on the Metal backend reads as `quads`.
+    #[must_use]
+    pub fn metal_mx8(&self) -> Option<&'static str> {
+        self.word(METAL_MX8)
     }
 
     /// `BLOOMERY_ROUTE_TRACE`: the route trace's new directory; `None` unset
@@ -1633,6 +1706,18 @@ impl Levers {
         }
     }
 
+    /// `BLOOMERY_NODE_LEND`: the residency machine lends the experts homed on
+    /// a tier to the stage card; `None` when unset, which the machine
+    /// resolves over the load's map ([`node_lend`]).
+    #[must_use]
+    pub fn node_lend(&self) -> Option<bool> {
+        match self.entry(NODE_LEND).value {
+            None => None,
+            Some(Value::Flag(b)) => Some(b),
+            ref v => panic!("{NODE_LEND} holds {v:?}, not a flag"),
+        }
+    }
+
     /// `BLOOMERY_LANE_PREFETCH`: the host union's row-lane packs prefetch
     /// each group's successor.
     #[must_use]
@@ -1743,6 +1828,13 @@ impl Levers {
             .map(|n| Levers::usize_of(INK2_PASSES, n))
     }
 
+    /// `BLOOMERY_INK2_PASS_ACT`: the rows the Inkling 2 prompt pass's routed-expert GEMMs read,
+    /// `full` unset.
+    #[must_use]
+    pub fn ink2_pass_act(&self) -> Ink2PassAct {
+        Ink2PassAct::of(Levers::defaulted(INK2_PASS_ACT, self.word(INK2_PASS_ACT)))
+    }
+
     /// `BLOOMERY_INK2_LOOPCD`: LoopCD-Hidden's strength for Inkling 2, ω, the row's value in
     /// units of its last place over that unit; `None` unset or 0, the rule off.
     #[must_use]
@@ -1756,6 +1848,19 @@ impl Levers {
     pub fn ink2_loopcd_ref(&self) -> u32 {
         let n = Levers::defaulted(INK2_LOOPCD_REF, self.count(INK2_LOOPCD_REF));
         u32::try_from(n).unwrap_or_else(|_| panic!("{INK2_LOOPCD_REF}={n} past u32"))
+    }
+
+    /// `BLOOMERY_RECALL_WIDE`: the rows of the wide verify window an Inkling 2 load builds its conv
+    /// rings and plan for, `24` or `32` ([`RECALL_WIDE_MAX`] at most); `None` off, the captured
+    /// verify's rows.
+    #[must_use]
+    pub fn recall_wide(&self) -> Option<usize> {
+        match Levers::defaulted(RECALL_WIDE, self.word(RECALL_WIDE)) {
+            "off" => None,
+            "24" => Some(24),
+            "32" => Some(RECALL_WIDE_MAX),
+            other => panic!("{RECALL_WIDE} holds {other:?}, a word its row does not take"),
+        }
     }
 
     /// `BLOOMERY_ROUTE_RESIDENT_BONUS`: λ, the bonus a routed decode step adds to the selection
@@ -3861,6 +3966,16 @@ fn word_ops_of(levers: &Levers) -> WordOps {
         Some(Value::Word("kernel")) => WordOps::Kernel,
         v => panic!("{WORD_OPS} holds {v:?}, not auto, memop or kernel"),
     }
+}
+
+/// `BLOOMERY_NODE_LEND` from the process environment ([`NODE_LEND`]), parsed
+/// as [`at_main`] parses it, and refused when it is set to a value its kind
+/// does not take and when a retired name is set: whether the residency
+/// machine lends the experts homed on a tier to the stage card, `None` when
+/// unset (the machine resolves it over the load's map). Nothing else.
+pub fn node_lend() -> Result<Option<bool>, LeverError> {
+    let env = process_env();
+    Ok(read(&env, Scope::NodeLend)?.node_lend())
 }
 
 /// Whether a tier's explicit listen or connect address is on a trusted local network:

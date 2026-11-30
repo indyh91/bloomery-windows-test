@@ -433,6 +433,14 @@ One CUDA driver variable is set for you: unset, `CUDA_SCALE_LAUNCH_QUEUES` becom
 stream, so a prompt batch's host thread does not wait on it); NVIDIA's other values (`0.25x`, `0.5x`, `4x`) are kept,
 and any other value stops the binary at start with a message, where the driver would ignore it.
 
+**Inkling 2's prompt pass: `BLOOMERY_INK2_PASS_ACT`.** On a file whose experts are NVFP4 (the Mini's `UD-Q4_K_XL`) and a
+build for a card with FP4 tensor cores, the prompt pass quantizes the rows that enter each expert GEMM to FP4 and runs
+the GEMMs on the card's FP4 product (`full`, the default). That is the faster path and it rounds the rows more coarsely
+than 8 bits do, so a prompt's first token and the cache it leaves differ slightly from the 8-bit pass's. `gate-up`
+keeps the rows of the down GEMM in 8 bits and gives back part of the speed; `exact` keeps every expert GEMM on 8-bit
+rows, the pass as it ran before FP4 rows. Only the prompt pass reads it: decode steps, a draft's verify rows and layers
+whose experts are not NVFP4 run the same under all three words. A word that is not one of them stops the start by name.
+
 ## 8. Running it as a service
 
 ### 8.1 API keys and binding
@@ -798,6 +806,12 @@ maximum absolute difference; the tool applies no acceptance band. The gates are 
   it serves under its bare name, and its calls carry the namespace in the `function_call` item's `namespace` field.
   `conversation`, an `item_reference` item and `background: true` with `store: false` or `stream: true` are refused.
 - **Anthropic Messages**: `POST /v1/messages` and `/v1/messages/count_tokens`, as llama-server serves them.
+  `thinking: {"type": "disabled"}` is `enable_thinking: false` (each template answers it as it answers that switch,
+  and one with `chat_template_kwargs.enable_thinking: true` beside it is a 400), and `thinking: {"type": "enabled",
+  "budget_tokens": N}` is `reasoning_budget: N`, except where no tracker can close the model's reasoning (Inkling 2,
+  Muse Spark): there a cap above 0 is not kept, the request runs with the template's own thinking and no cap, and the
+  server's stderr prints one line a request naming it (`thinking.budget_tokens N is not kept`). The answer carries no
+  field for it.
 - **Chat token counts**: `POST /chat/completions/input_tokens` (and `/v1/`) answers `{"input_tokens": N}` for the
   same chat request, an image as its span; `max_tokens` is not needed.
 - **Prompt ids**: `POST /apply-template` takes a chat request's `messages`, tools and template options and answers
@@ -886,7 +900,10 @@ template uses is read from the call it renders, and a `tool_choice` that forces 
 
 - **`reasoning_budget`** (on `/v1/chat/completions` and `/completion`): llama-server's think span budget in generated
   ids, `0` closing it at once, `-1` or absent unrestricted, ignored when the template already closed the span. A
-  Qwen3-Coder `<tool_call>` ends the span too. A finite budget beside a forced `tool_choice` is a 400.
+  Qwen3-Coder `<tool_call>` ends the span too. A finite budget beside a forced `tool_choice` is a 400. Inkling 2's
+  thinking is a block, not a `<think>` span: there `0` is the request for no thinking (below), `-1` or absent leaves the
+  model unrestricted, and any other budget is a 400 naming the field, as on Muse Spark, whose reasoning is a message to
+  `self`. A budget no tracker can spend is refused, never accepted and ignored.
 - **`reasoning_loop`** (on every generating route): `true` ends a generation whose open think span repeats a cycle of
   up to 1,024 ids over at least 256 ids and one whole cycle. It ends with the reasoning so far and `finish_reason`
   `reasoning_loop` (`stop_reason` on `/v1/messages`, `stop_type` on `/completion`; on `/v1/responses` `status`
@@ -903,8 +920,33 @@ template uses is read from the call it renders, and a `tool_choice` that forces 
   both. Every other word asks for
   reasoning: a template whose thinking is off until `enable_thinking` is set (V4.1's) gets `enable_thinking: true`, and
   `max` also adds its maximum-effort header. A `chat_template_kwargs` `enable_thinking` in the same request wins.
-  `/props`' `thinking_off` names the template's case: `"switch"`, `"low_effort"`, `"off_word"` or `"neither"`. Unlike llama-server,
-  a request that names neither field keeps the template's own default (thinking is off for V4.1).
+  A top-level `enable_thinking` (a boolean, as Qwen's clients send it) is the same request as the one in
+  `chat_template_kwargs`, and two that disagree are a 400. A template that has no switch, no effort knob and a
+  generation prompt that leaves a think span open (the model always thinks) refuses `"none"` and
+  `enable_thinking: false` with a 400 naming the field, and one line at start says so; a template whose generation
+  prompt opens no span has nothing to turn off and renders as it does, whether it never names the tags (Qwen3-Coder's)
+  or names them only to strip a history turn's reasoning (a Qwen3-2507 GGUF's).
+  Inkling 2's template writes no generation prompt (the model opens its own block, thinking among them) and its effort
+  `none` is level 0, which does not stop the reasoning. There `"none"`, `enable_thinking: false` (top level or in the
+  kwargs), a kwargs `reasoning_effort` of `"none"` and `reasoning_budget: 0` each render the effort-0 prompt and end
+  it with `<|message_model|><|content_text|>`, the template's own start of an assistant turn that is only text, so the
+  model begins inside its answer block; the reply is `content` from its first byte. That block is the whole answer: a
+  thinking block or another text block the model opens after it ends the generation (`finish_reason` `stop`, and
+  `end_turn` with no `stop_sequence` on `/v1/messages`), so neither reaches `reasoning_content` nor joins `content`,
+  while such a request reads no call, so a block of another kind the model opens after it (a call block under
+  `tool_choice: "none"`) stays in `content` as the model wrote it. A request whose program starts at
+  the first generated id (a forced `tool_choice`, a JSON `response_format`) writes its own header or text and keeps
+  the effort-0 prompt alone, and `add_generation_prompt: false` keeps the template's render. So does a request the
+  server scans for tool calls (non-empty `tools` and a `tool_choice` other than `"none"`): the answer block is a text
+  block and takes the slot where the model opens its call, so a model that starts inside it answers in a sentence
+  and ends without calling. That request's prompt is the template's own effort-0 render, the model may think before it
+  calls, and the thinking comes back as `reasoning_content` (a `thinking` block on `/v1/messages`) although thinking was
+  asked off; `reasoning_budget: 0` is the same switch there and any other budget is still a 400. One line at start
+  says so. A request with `tool_choice: "none"` or no tools keeps the answer block. A template whose assistant
+  turn is not that block refuses the request by name.
+  `/props`' `thinking_off` names the template's case: `"switch"`, `"low_effort"`, `"off_word"`, `"neither"` or
+  `"fixed"`. Unlike llama-server, a request that names neither field keeps the template's own default (thinking is off
+  for V4.1).
 - **`developer` messages** reach the template as `system`, as llama-server maps them, except on GPT-OSS's template.
 
 ### 11.4 Structured output

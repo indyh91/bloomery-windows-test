@@ -43,10 +43,12 @@ fn retired() -> impl Iterator<Item = &'static LeverSpec> {
 /// The rows read below every binary's `main` (the pool's two, the host's
 /// room, the NVMe tier's four, [`nvtier_levers`], the tier link,
 /// [`tier_link`], the tiers' nodes, [`tier_nodes`], the page words' adds,
-/// [`word_ops`], the need hook, [`need_levers`], and the cards' margin,
-/// [`card_margin`]), which no `at_main` list refuses.
+/// [`word_ops`], the residency machine's lend, [`node_lend`], the need hook,
+/// [`need_levers`], and the cards' margin, [`card_margin`]), which no
+/// `at_main` list refuses.
 fn pool(r: &LeverSpec) -> bool {
     r.name == CARD_MARGIN
+        || r.name == NODE_LEND
         || r.name == THREADS
         || r.name == SPIN
         || r.name == HOST_ROOM
@@ -737,6 +739,7 @@ fn accessors_read_their_rows() {
             CARD_DONTNEED,
             R8,
             RESIDENCY,
+            NODE_LEND,
             QWEN38_EXPERTS,
             HOSTSTREAM,
             XSTREAM,
@@ -755,8 +758,11 @@ fn accessors_read_their_rows() {
             AUTOTUNE,
             INK2_DENSE,
             INK2_PASSES,
+            METAL_MX8,
+            INK2_PASS_ACT,
             INK2_LOOPCD,
             INK2_LOOPCD_REF,
+            RECALL_WIDE,
             ROUTE_RESIDENT_BONUS,
             ROUTE_TOPK,
             ROUTE_MASK,
@@ -787,6 +793,30 @@ fn ink2_dense_takes_bf16_or_q8_0_and_refuses_the_rest() {
     }
 }
 
+/// `BLOOMERY_INK2_PASS_ACT` is `full` unset, takes `gate-up` and `exact`, and refuses any other
+/// word by name with the words the row takes.
+#[test]
+fn ink2_pass_act_takes_its_three_words_and_refuses_the_rest() {
+    let act = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Every).map(|l| l.ink2_pass_act());
+    assert_eq!(act(&[]).unwrap(), Ink2PassAct::Full);
+    for w in Ink2PassAct::ALL {
+        assert_eq!(act(&[(INK2_PASS_ACT, w.as_str())]).unwrap(), w);
+    }
+    assert!(Ink2PassAct::Full.gate_up() && Ink2PassAct::Full.down());
+    assert!(Ink2PassAct::GateUp.gate_up() && !Ink2PassAct::GateUp.down());
+    assert!(!Ink2PassAct::Exact.gate_up() && !Ink2PassAct::Exact.down());
+    for bad in ["gate_up", "Full", "w4a8", "1", ""] {
+        let Err(e) = act(&[(INK2_PASS_ACT, bad)]) else {
+            panic!("{bad:?} is not a word of the row and must be refused");
+        };
+        let text = e.to_string();
+        assert!(
+            text.contains(INK2_PASS_ACT) && text.contains("one of full, gate-up, exact"),
+            "{text}"
+        );
+    }
+}
+
 /// `BLOOMERY_INK2_PASSES` is no count unset (the folder's own `num_passes`),
 /// takes the counts 1 to [`INK2_PASSES_MAX`], and refuses a count outside them
 /// and a word that is no count, by name.
@@ -806,6 +836,28 @@ fn ink2_passes_takes_one_to_five_and_refuses_the_rest() {
             panic!("{bad:?} is not a count of the row and must be refused");
         };
         assert!(e.to_string().contains(INK2_PASSES), "{e}");
+    }
+}
+
+/// `BLOOMERY_RECALL_WIDE` is off unset and as `off`, takes the widths 24 and 32 (the widest being
+/// [`RECALL_WIDE_MAX`]), and refuses any other word by name with the words the row takes.
+#[test]
+fn recall_wide_takes_off_24_and_32_and_refuses_the_rest() {
+    let wide = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::Every).map(|l| l.recall_wide());
+    assert_eq!(wide(&[]).unwrap(), None);
+    assert_eq!(wide(&[(RECALL_WIDE, "off")]).unwrap(), None);
+    assert_eq!(wide(&[(RECALL_WIDE, "24")]).unwrap(), Some(24));
+    assert_eq!(wide(&[(RECALL_WIDE, "32")]).unwrap(), Some(RECALL_WIDE_MAX));
+    assert_eq!(RECALL_WIDE_MAX, 32);
+    for bad in ["8", "16", "33", "64", "on", "Off", "32 ", ""] {
+        let Err(e) = wide(&[(RECALL_WIDE, bad)]) else {
+            panic!("{bad:?} is not a word of the row and must be refused");
+        };
+        let text = e.to_string();
+        assert!(
+            text.contains(RECALL_WIDE) && text.contains("one of off, 24, 32"),
+            "{text}"
+        );
     }
 }
 
@@ -962,6 +1014,25 @@ fn schemajump_is_on_unless_off() {
         panic!("a word the row does not take is refused");
     };
     assert!(e.to_string().contains("BLOOMERY_SCHEMAJUMP"), "{e}");
+}
+
+/// `BLOOMERY_METAL_MX8` takes `quads` and `rows`, unset is no word (an Inkling 2
+/// run on the Metal backend reads it as `quads`), and any other word is refused
+/// by name.
+#[test]
+fn metal_mx8_takes_quads_and_rows() {
+    for w in ["quads", "rows"] {
+        let set = read(&env(&[(METAL_MX8, w)]), Scope::Every).expect("a word the row takes");
+        assert_eq!(set.metal_mx8(), Some(w));
+    }
+    let set = read(&env::<&str>(&[]), Scope::Every).expect("unset is no word");
+    assert_eq!(set.metal_mx8(), None);
+    for bad in ["planes", "Quads", "1", ""] {
+        let Err(other) = read(&env(&[(METAL_MX8, bad)]), Scope::Every) else {
+            panic!("{bad:?} is no word of the row");
+        };
+        assert!(other.to_string().contains(METAL_MX8), "{other}");
+    }
 }
 
 /// `BLOOMERY_MTP_WIDTH` takes its two words, unset is no word (a run that
@@ -2822,6 +2893,29 @@ fn word_ops_reads_each_word_and_refuses_the_rest() {
     assert!(read(&env(&[(WORD_OPS, "kernel")]), NO_LEVER).is_ok());
 }
 
+/// The residency machine's lend ([`Scope::NodeLend`]): unset is its own state
+/// (the machine resolves it over the load's map), `0` and `1` are the two
+/// values, anything else is refused by name, and every binary's `main` acts
+/// on it.
+#[test]
+fn node_lend_is_unset_unless_asked() {
+    let lend = |pairs: &[(&str, &str)]| read(&env(pairs), Scope::NodeLend).map(|l| l.node_lend());
+    assert_eq!(lend(&[]).unwrap(), None);
+    assert_eq!(lend(&[(NODE_LEND, "0")]).unwrap(), Some(false));
+    assert_eq!(lend(&[(NODE_LEND, "1")]).unwrap(), Some(true));
+    for bad in ["on", "true", "2", "", " 1"] {
+        let Err(e) = lend(&[(NODE_LEND, bad)]) else {
+            panic!("{bad:?} is not a flag of the row and must be refused");
+        };
+        assert!(e.to_string().contains(NODE_LEND), "{e}");
+    }
+    assert!(read(&env(&[(NODE_LEND, "1")]), NO_LEVER).is_ok());
+    let Err(e) = read(&env(&[(NODE_LEND, "2")]), NO_LEVER) else {
+        panic!("a binary's reading checks the value as the machine's does");
+    };
+    assert!(e.to_string().contains(NODE_LEND), "{e}");
+}
+
 /// The pool reads its two levers alone — any other lever, whatever its value,
 /// is its binary's — and refuses a retired name.
 #[test]
@@ -3535,10 +3629,16 @@ fn a_set_words_least_fewest_holds_its_own_p() {
 /// unset is `None`, and a word outside `allowed` is refused by name.
 #[test]
 fn draft_word_is_typed_and_checked_against_the_seat() {
-    use crate::DraftWord::{Dspark, Lookup, Mtp, Off};
-    let all = [Lookup, Dspark, Mtp, Off];
+    use crate::DraftWord::{Dspark, Lookup, Mtp, Off, Recall};
+    let all = [Lookup, Recall, Dspark, Mtp, Off];
+    assert_eq!(
+        all,
+        crate::DraftWord::ALL,
+        "every word the row takes, in its order"
+    );
     for (text, want) in [
         ("lookup", Lookup),
+        ("recall", Recall),
         ("dspark", Dspark),
         ("mtp", Mtp),
         ("off", Off),

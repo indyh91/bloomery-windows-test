@@ -31,12 +31,15 @@
 //! until the slot's next reset, and each prompt call (or the first step when
 //! the call is empty) prints an `mtp prompt` record that names why.
 //!
-//! The lookup draft (`runtime::Lookup`, `BLOOMERY_DRAFT=lookup`) has one
-//! owner too, [`Lookups`]: it needs no weights and no draft side in the
-//! body, only a body whose session verifies rows, so every seat whose body
-//! has a multi-row pass serves it through this one type, the MTP table
+//! The drafts of the token history (`runtime::Lookup`, `BLOOMERY_DRAFT=lookup`,
+//! and `runtime::Recall`, `BLOOMERY_DRAFT=recall`) have one owner too,
+//! [`HistoryDrafts`]: they need no weights and no draft side in the body, only
+//! a body whose session verifies rows, so every seat whose body has a
+//! multi-row pass serves one through this one type, the MTP table
 //! ([`SlotDrafts::lookup`]) and the served draft (`served::ServedDraft`)
-//! alike.
+//! alike. The owner drives a draft through [`HistoryDraft`] and holds its
+//! pass width as the type of its window, so a history draft is a type and
+//! its rule, never a copy of the owner.
 
 use app::mtp::{MtpBody, MtpDraft, Parked, ParkedBytes, SlotWalks, SlotWindow, prompt_media};
 use app::{Draw, Keep, Prompt, RoundWindow, RowsLog, Session, SessionError};
@@ -51,8 +54,8 @@ use bloomery_gpu_gates::record::{self, Record};
 use runtime::prompt::CallEnd;
 use runtime::width::{Choosing, Chosen, Clock, Mode as WidthMode, Wall};
 use runtime::{
-    Advance, Argmax, Committed, Draft, Lookup, Pick, Plain, RowLogits, Sample, SampleBest,
-    Speculative, Target, Verify, Want, WidthError, Widths, Window,
+    Advance, Argmax, Committed, Draft, HistoryDraft, Lookup, Pick, Plain, RowLogits, Rule, Sample,
+    SampleBest, Speculative, Target, Verify, Want, WidthError, Widths, Window,
 };
 use serve::{DraftProps, Drafted, EngineProps, Sampler};
 
@@ -85,11 +88,14 @@ pub(crate) fn reads_best(best: Option<usize>) -> bool {
     best.is_some_and(|k| k <= best::BEST)
 }
 
-/// A slot's lookup window behind its width chooser, as [`Lookups`] drives
-/// it: a trait object, so the owner is generic over its target alone.
-trait LookupWindow<T> {
-    fn lookup(&self) -> &Lookup;
-    fn lookup_mut(&mut self) -> &mut Lookup;
+/// A slot's history-draft window behind its width chooser, as [`HistoryDrafts`]
+/// drives it: a trait object, so the owner is generic over its target alone,
+/// whichever draft and pass width the window holds.
+trait HistoryWindow<T> {
+    fn history(&self) -> &dyn HistoryDraft;
+    fn history_mut(&mut self) -> &mut dyn HistoryDraft;
+    /// The rows one pass of this window verifies.
+    fn rows(&self) -> usize;
     /// The chooser's record of the request before printed
     /// ([`print_widths`]), then its pass in flight discarded.
     fn close(&mut self);
@@ -118,18 +124,24 @@ trait LookupWindow<T> {
     fn unprinted(&mut self) -> u64;
 }
 
-impl<T, C> LookupWindow<T> for Speculative<Choosing<Lookup, C>, LOOKUP_ROWS>
+impl<T, D, C, const M: usize> HistoryWindow<T> for Speculative<Choosing<D, C>, M>
 where
     T: Verify + RowLogits,
     T::Error: From<WidthError> + std::error::Error + 'static,
+    D: Draft<T> + HistoryDraft,
     C: Clock,
+    Window<M>: Widths,
 {
-    fn lookup(&self) -> &Lookup {
+    fn history(&self) -> &dyn HistoryDraft {
         self.draft().draft()
     }
 
-    fn lookup_mut(&mut self) -> &mut Lookup {
+    fn history_mut(&mut self) -> &mut dyn HistoryDraft {
         self.draft_mut().draft_mut()
+    }
+
+    fn rows(&self) -> usize {
+        M
     }
 
     fn close(&mut self) {
@@ -200,11 +212,11 @@ where
 }
 
 /// A call on a slot's sequence, by what it closes of the slot's chooser
-/// ([`Lookups::at`]).
+/// ([`HistoryDrafts::at`]).
 #[derive(Clone, Copy)]
 enum Call {
     /// The window's own pass: nothing closed. The slot's pass before landed
-    /// at its end ([`LookupWindow::pass`]), and every other slot's calls go
+    /// at its end ([`HistoryWindow::pass`]), and every other slot's calls go
     /// to their own chooser.
     Pass,
     /// Any other call that moves or replaces the slot's sequence (a prompt
@@ -215,40 +227,38 @@ enum Call {
     Moved,
 }
 
-/// The lookup draft a seat serves, its one owner: each resident slot's
+/// The history draft a seat serves (the lookup of [`LOOKUP_ROWS`] rows, or
+/// the recall draft of `recalled::RECALL_ROWS`), its one owner: each resident slot's
 /// window over its own context behind its own width chooser, as each slot
 /// has its own MTP draft ([`SlotDrafts::open`]), verified by the target's
-/// pass of [`LOOKUP_ROWS`] rows. A chooser's acceptance, costs, pass in
-/// flight and request record are its slot's alone: slots that take turns
-/// neither drop nor mix each other's. Every call reaches a slot's context
-/// through [`Lookups::at`], which closes the slot's chooser for the call's
-/// kind ([`Call`]) first.
+/// pass of the window's rows ([`HistoryDrafts::rows`]).
+///
+/// A chooser's acceptance, costs, pass in flight and request record are its
+/// slot's alone: slots that take turns neither drop nor mix each other's.
+/// Every call reaches a slot's context through [`HistoryDrafts::at`], which
+/// closes the slot's chooser for the call's kind ([`Call`]) first.
+///
 /// A context follows its slot by the positions the calls stand at
-/// ([`Lookup::stand`]): a cut back needs nothing told, the next call keeps
-/// the context below its position. A slot whose sequence is put back from a
-/// saved state is forgotten ([`Lookups::forget`]) or given the context saved
-/// with it ([`Lookups::unpark`]). On a target that keeps its token history
-/// ([`History`]), a context behind the target's position is rebuilt from
-/// it, so the positions a round of plain steps ran without the draft come
-/// back too.
-pub(crate) struct Lookups<T> {
+/// ([`HistoryDraft::stand`]): a cut back needs nothing told, the next call
+/// keeps the context below its position. A slot whose sequence is put back
+/// from a saved state is forgotten ([`HistoryDrafts::forget`]) or given the
+/// context saved with it ([`HistoryDrafts::unpark`]). On a target that keeps
+/// its token history ([`History`]), a context behind the target's position
+/// is rebuilt from it, so the positions a round of plain steps ran without
+/// the draft come back too.
+pub(crate) struct HistoryDrafts<T> {
     /// Each slot's window, by slot.
-    windows: Vec<Box<dyn LookupWindow<T>>>,
+    windows: Vec<Box<dyn HistoryWindow<T>>>,
     history: Option<History<T>>,
     /// The width chooser of a round of several slots' windows verified
     /// together ([`RoundDrafts`]), each slot's own chooser bypassed there.
     batch: runtime::width::Batch,
 }
 
-impl<B: Prompt + Keep + Rows + Rollback> Lookups<Session<B>> {
-    /// The lookup of `slots` resident slots on `s`, each behind a width
-    /// chooser of `mode`. Each slot the session serves now opens its window
-    /// through [`Session::with_draft`] with that slot selected, which
-    /// captures the verify pass on that slot (`log` told of it), as
-    /// [`SlotDrafts::open`] does; a slot the seat adds after captures on its
-    /// first verify. Slot 0 is selected after. Load-time; refused by name for
-    /// no slot and a rule the chooser cannot run by.
-    pub(crate) fn open(
+impl<B: Prompt + Keep + Rows + Rollback> HistoryDrafts<Session<B>> {
+    /// The lookup draft ([`LOOKUP_ROWS`] rows) on `slots` resident slots
+    /// ([`HistoryDrafts::open`]).
+    pub(crate) fn lookup(
         s: &mut Session<B>,
         slots: usize,
         mode: WidthMode,
@@ -259,29 +269,57 @@ impl<B: Prompt + Keep + Rows + Rollback> Lookups<Session<B>> {
         B: Slots,
         B::Seq: 'static,
     {
-        record::require(record::groups::drafted::WIDTH, "drafted::Lookups::open");
-        if slots == 0 {
-            return Err("the lookup draft of no slot".into());
+        Self::open::<Lookup, LOOKUP_ROWS>(s, slots, mode, log, history, Lookup::new, Lookup::RULE)
+    }
+
+    /// `draft` (a fresh one a slot) over `slots` resident slots on `s`, each
+    /// behind a width chooser of `mode` by `rule`, its window `M` =
+    /// [`Draft::WIDTH`] + 1 rows (held at compile time). Each slot the session serves now opens its
+    /// window through [`Session::with_draft`] with that slot selected, which
+    /// captures the verify pass of every width on that slot (`log` told of
+    /// each), as [`SlotDrafts::open`] does; a slot the seat adds after
+    /// captures on its first verify. Slot 0 is selected after. Load-time;
+    /// refused by name for no slot and a rule the chooser cannot run by.
+    pub(super) fn open<D, const M: usize>(
+        s: &mut Session<B>,
+        slots: usize,
+        mode: WidthMode,
+        log: &mut impl RowsLog,
+        history: Option<History<Session<B>>>,
+        draft: impl Fn() -> D,
+        rule: Rule,
+    ) -> Result<Self, GateError>
+    where
+        B: Slots,
+        B::Seq: 'static,
+        D: Draft<Session<B>> + HistoryDraft + 'static,
+        Window<M>: Widths,
+    {
+        record::require(
+            record::groups::drafted::WIDTH,
+            "drafted::HistoryDrafts::open",
+        );
+        const {
+            assert!(
+                M == <D as Draft<Session<B>>>::WIDTH + 1,
+                "a history draft's window verifies its Draft::WIDTH + 1 rows"
+            );
         }
-        let choosing = || {
-            <Lookup as Chosen<Session<B>>>::choosing_by(
-                Lookup::new(),
-                mode,
-                Lookup::RULE,
-                Wall::new(),
-            )
-        };
-        let mut windows: Vec<Box<dyn LookupWindow<Session<B>>>> = Vec::with_capacity(slots);
+        if slots == 0 {
+            return Err(format!("the {} draft of no slot", draft().kind()).into());
+        }
+        let choosing = || <D as Chosen<Session<B>>>::choosing_by(draft(), mode, rule, Wall::new());
+        let mut windows: Vec<Box<dyn HistoryWindow<Session<B>>>> = Vec::with_capacity(slots);
         for slot in 0..slots {
             if slot < s.slots() {
                 s.select_slot(slot)?;
-                windows.push(Box::new(s.with_draft::<_, LOOKUP_ROWS>(choosing()?, log)?));
+                windows.push(Box::new(s.with_draft::<_, M>(choosing()?, log)?));
             } else {
-                windows.push(Box::new(Speculative::<_, LOOKUP_ROWS>::new(choosing()?)));
+                windows.push(Box::new(Speculative::<_, M>::new(choosing()?)));
             }
         }
         s.select_slot(0)?;
-        Ok(Lookups {
+        Ok(HistoryDrafts {
             windows,
             history,
             batch: runtime::width::Batch::default(),
@@ -289,10 +327,45 @@ impl<B: Prompt + Keep + Rows + Rollback> Lookups<Session<B>> {
     }
 }
 
-impl<T: Target> Lookups<T> {
+impl<T> HistoryDrafts<T> {
+    /// The rows one pass of the draft verifies: its [`Draft::WIDTH`] + 1.
+    pub(crate) fn rows(&self) -> usize {
+        self.window(0).rows()
+    }
+
+    /// The draft's name, as `/props` and `BLOOMERY_DRAFT` spell it.
+    fn kind(&self) -> &'static str {
+        self.window(0).history().kind()
+    }
+
+    /// `p` with `engine.draft` the history draft's: its name and the ids a
+    /// pass proposes (its rows less the token at the position); no file, no
+    /// device bytes.
+    pub(crate) fn props(&self, mut p: EngineProps) -> EngineProps {
+        let kind = self.kind();
+        p.draft = Some(DraftProps {
+            model: kind.to_owned(),
+            n_max: Some(self.rows() as u64 - 1),
+            kind: Some(kind.to_owned()),
+            ..DraftProps::default()
+        });
+        p
+    }
+
+    /// A window of the table: every slot's holds the same draft and width,
+    /// and the table holds a slot at least ([`HistoryDrafts::open`] refuses none).
+    fn window(&self, slot: usize) -> &dyn HistoryWindow<T> {
+        self.windows
+            .get(slot)
+            .expect("a history-draft table holds a window a slot, and a slot at least")
+            .as_ref()
+    }
+}
+
+impl<T: Target> HistoryDrafts<T> {
     /// `slot`'s context, the slot's chooser closed for `call` first: the one
     /// way to a slot's context. Refused by name past the slots.
-    fn at(&mut self, slot: usize, call: Call) -> Result<&mut Lookup, GateError> {
+    fn at(&mut self, slot: usize, call: Call) -> Result<&mut dyn HistoryDraft, GateError> {
         let slots = self.windows.len();
         let w = self
             .windows
@@ -301,10 +374,10 @@ impl<T: Target> Lookups<T> {
         if let Call::Moved = call {
             w.close();
         }
-        Ok(w.lookup_mut())
+        Ok(w.history_mut())
     }
 
-    /// [`Lookups::at`], the context rebuilt from the target's history of the
+    /// [`HistoryDrafts::at`], the context rebuilt from the target's history of the
     /// positions before `pos` when it holds fewer and the target keeps one.
     fn before(
         &mut self,
@@ -312,7 +385,7 @@ impl<T: Target> Lookups<T> {
         slot: usize,
         pos: usize,
         call: Call,
-    ) -> Result<&mut Lookup, GateError> {
+    ) -> Result<&mut dyn HistoryDraft, GateError> {
         let history = self.history.and_then(|h| h(t)).filter(|h| h.len() >= pos);
         let l = self.at(slot, call)?;
         if l.context().len() < pos
@@ -351,7 +424,7 @@ impl<T: Target> Lookups<T> {
     }
 
     /// The seat's plain step of `last` on `slot`, the target's selected
-    /// one, took `next` ([`Lookups::told`] at the position before the
+    /// one, took `next` ([`HistoryDrafts::told`] at the position before the
     /// target's).
     pub(crate) fn stepped(
         &mut self,
@@ -365,7 +438,7 @@ impl<T: Target> Lookups<T> {
     }
 
     /// A round of several slots' steps: `slot`'s row of `last` at position
-    /// `pos` took `next` ([`Lookups::told`]), whichever slot the target
+    /// `pos` took `next` ([`HistoryDrafts::told`]), whichever slot the target
     /// selects after. Refused by name on a target that keeps its token
     /// history: a context rebuilt there would read the selected slot's
     /// history, not `slot`'s.
@@ -406,7 +479,7 @@ impl<T: Target> Lookups<T> {
 
     /// One pass on `slot`, the target's selected one, from `last`: the
     /// context stood at the target's position, then the slot's window's
-    /// pass ([`LookupWindow::pass`]), each row's id taken by `take`; the kept
+    /// pass ([`HistoryWindow::pass`]), each row's id taken by `take`; the kept
     /// ids into `out`.
     pub(crate) fn pass(
         &mut self,
@@ -432,12 +505,12 @@ impl<T: Target> Lookups<T> {
     /// `slot`'s context, for a state the seat saves of that slot.
     pub(crate) fn park(&self, slot: usize) -> Result<Vec<u32>, GateError> {
         match self.windows.get(slot) {
-            Some(w) => Ok(w.lookup().context().to_vec()),
+            Some(w) => Ok(w.history().context().to_vec()),
             None => Err(format!("slot {slot}: the lookup draft holds no such slot").into()),
         }
     }
 
-    /// `ctx`, which [`Lookups::park`] took with a state, as `slot`'s context
+    /// `ctx`, which [`HistoryDrafts::park`] took with a state, as `slot`'s context
     /// once that state is put back on the slot.
     pub(crate) fn unpark(&mut self, slot: usize, ctx: &[u32]) -> Result<(), GateError> {
         self.at(slot, Call::Moved)?.rebuild(ctx);
@@ -461,18 +534,6 @@ pub(crate) fn drafted(c: Committed) -> Drafted {
     } else {
         Drafted::default()
     }
-}
-
-/// `engine.draft` of the lookup draft ([`Lookups`]): no file, no device
-/// bytes.
-pub(crate) fn lookup_props(mut p: EngineProps) -> EngineProps {
-    p.draft = Some(DraftProps {
-        model: "lookup".to_owned(),
-        n_max: Some(LOOKUP_ROWS as u64 - 1),
-        kind: Some("lookup".to_owned()),
-        ..DraftProps::default()
-    });
-    p
 }
 
 /// A slot's draft side of a saved sequence ([`SlotDrafts::park`]): what the
@@ -584,7 +645,7 @@ where
     off: Vec<Option<(&'static str, bool)>>,
     /// The lookup draft of every slot, in place of the MTP draft
     /// ([`SlotDrafts::lookup`]); `None` otherwise.
-    lookups: Option<Lookups<Session<B>>>,
+    history_drafts: Option<HistoryDrafts<Session<B>>>,
 }
 
 impl<B: MtpBody, const M: usize> SlotDrafts<B, M>
@@ -597,11 +658,11 @@ where
             specs: Vec::new(),
             batch: runtime::width::Batch::default(),
             off: Vec::new(),
-            lookups: None,
+            history_drafts: None,
         }
     }
 
-    /// The lookup draft on each of `slots` resident slots ([`Lookups::open`]:
+    /// The lookup draft on each of `slots` resident slots ([`HistoryDrafts::lookup`]:
     /// each slot's verify pass captured now, `log` told of each, behind the
     /// width chooser of `mode`) in place of the MTP draft: no slot's draft is
     /// ever off, and a cut or a state put back needs no rejoin. Load-time.
@@ -619,7 +680,7 @@ where
             specs: Vec::new(),
             batch: runtime::width::Batch::default(),
             off: Vec::new(),
-            lookups: Some(Lookups::open(s, slots, mode, log, None)?),
+            history_drafts: Some(HistoryDrafts::lookup(s, slots, mode, log, None)?),
         })
     }
 
@@ -665,13 +726,13 @@ where
             specs,
             batch: runtime::width::Batch::default(),
             off: vec![None; slots],
-            lookups: None,
+            history_drafts: None,
         })
     }
 
-    /// Whether a draft runs, the MTP draft or the lookup.
+    /// Whether a draft runs, the MTP draft or a history draft.
     pub(crate) fn drafts(&self) -> bool {
-        !self.specs.is_empty() || self.lookups.is_some()
+        !self.specs.is_empty() || self.history_drafts.is_some()
     }
 
     /// Whether the MTP draft runs: a cut or a state put back rejoins it or
@@ -680,9 +741,18 @@ where
         !self.specs.is_empty()
     }
 
-    /// Whether the lookup draft runs ([`SlotDrafts::lookup`]).
-    pub(crate) fn looks_up(&self) -> bool {
-        self.lookups.is_some()
+    /// Whether a history draft runs ([`SlotDrafts::lookup`] opens the lookup's).
+    pub(crate) fn serves_history(&self) -> bool {
+        self.history_drafts.is_some()
+    }
+
+    /// `p` with `engine.draft` the history draft's ([`HistoryDrafts::props`]);
+    /// `p` as it was where the table runs none.
+    pub(crate) fn history_props(&self, p: EngineProps) -> EngineProps {
+        match &self.history_drafts {
+            Some(l) => l.props(p),
+            None => p,
+        }
     }
 
     /// Whether `slot` drafts through a window of the table: false with no
@@ -852,7 +922,7 @@ where
 
     /// The prompt call's order, the one owner of it: under the lookup
     /// `plain` with its ids fed to the slot's context
-    /// ([`Lookups::prompt_call`]); the off slot's record and the session's
+    /// ([`HistoryDrafts::prompt_call`]); the off slot's record and the session's
     /// own call, else under the draft the chooser's passes closed out,
     /// `drafted` (the window's prompt call) and the join record, else
     /// `plain`.
@@ -864,7 +934,7 @@ where
         plain: impl FnOnce(&mut Session<B>) -> Result<u32, GateError>,
         drafted: impl FnOnce(&mut Spec<B, M>, &mut Session<B>) -> Result<u32, GateError>,
     ) -> Result<u32, GateError> {
-        if let Some(l) = &mut self.lookups {
+        if let Some(l) = &mut self.history_drafts {
             return l.prompt_call(s, slot, ids, plain);
         }
         if self.is_off(slot) {
@@ -935,7 +1005,7 @@ where
                 .logits_into(row)
                 .map_err(|e| format!("logits of the step: {e}"))?;
         }
-        if let Some(l) = &mut self.lookups {
+        if let Some(l) = &mut self.history_drafts {
             l.stepped(s, slot, last, next)?;
         }
         if let Some(spec) = self.spec_mut(slot)?.filter(|_| drafting) {
@@ -1013,7 +1083,7 @@ where
         last: u32,
         out: &mut Vec<u32>,
     ) -> Result<Drafted, GateError> {
-        if let Some(l) = &mut self.lookups {
+        if let Some(l) = &mut self.history_drafts {
             return l.pass(s, slot, last, Taking::Argmax, out);
         }
         self.pass_taking(s, slot, last, &mut Argmax, out)
@@ -1046,7 +1116,7 @@ where
             history.push(id);
             id
         };
-        let d = match (&mut self.lookups, reads_best(best)) {
+        let d = match (&mut self.history_drafts, reads_best(best)) {
             (Some(l), true) => l.pass(s, slot, last, Taking::SampleBest(&mut draw), out),
             (Some(l), false) => l.pass(s, slot, last, Taking::Sample(&mut draw), out),
             (None, true) => self.pass_taking(s, slot, last, &mut SampleBest(&mut draw), out),
@@ -1083,8 +1153,8 @@ where
     /// The most positions one pass on `slot` runs: a window's rows while its
     /// draft runs, one step's without it or while it is off.
     pub(crate) fn pass_rows(&self, slot: usize) -> usize {
-        if self.lookups.is_some() {
-            return LOOKUP_ROWS;
+        if let Some(l) = &self.history_drafts {
+            return l.rows();
         }
         match (self.specs.get(slot), self.is_off(slot)) {
             (Some(Some(_)), false) => <Spec<B, M> as Advance<Session<B>>>::ROWS,
@@ -1093,13 +1163,22 @@ where
     }
 
     /// The session's reset, then `slot`'s draft — the session's selected
-    /// slot's, the sequence the reset emptied — started over and on again;
-    /// every other slot's draft stands as it is. Refused as
-    /// [`SlotDrafts::has`] refuses, before the reset.
+    /// slot's, the sequence the reset emptied — started over and on again
+    /// ([`SlotDrafts::restart`]); every other slot's draft stands as it is.
+    /// Refused as [`SlotDrafts::has`] refuses, before the reset.
     pub(crate) fn reset(&mut self, s: &mut Session<B>, slot: usize) -> Result<(), GateError> {
-        let drafting = self.has(slot)?;
+        self.has(slot)?;
         s.reset()?;
-        if let Some(l) = &mut self.lookups {
+        self.restart(slot)
+    }
+
+    /// `slot`'s draft started over and on again, for a sequence the model's
+    /// reset emptied without the session's ([`SlotDrafts::reset`] is both):
+    /// the history draft's context forgotten, the MTP draft's off reason
+    /// cleared and its walk restarted. Refused as [`SlotDrafts::has`] refuses.
+    pub(crate) fn restart(&mut self, slot: usize) -> Result<(), GateError> {
+        let drafting = self.has(slot)?;
+        if let Some(l) = &mut self.history_drafts {
             l.forget(slot)?;
         }
         if drafting {
@@ -1119,7 +1198,7 @@ where
         for spec in self.specs.iter_mut().flatten() {
             print_widths(spec);
         }
-        if let Some(l) = &mut self.lookups {
+        if let Some(l) = &mut self.history_drafts {
             l.close();
         }
     }
@@ -1129,7 +1208,7 @@ where
     /// `None` without a draft. The state keeps the draft's store and the
     /// arenas the waiting rows sit in. Refused as [`SlotDrafts::has`].
     pub(crate) fn park(&self, slot: usize) -> Result<Option<ParkedDraft<B::Arena>>, GateError> {
-        if let Some(l) = &self.lookups {
+        if let Some(l) = &self.history_drafts {
             return Ok(Some(ParkedDraft {
                 draft: Side::Lookup(l.park(slot)?),
                 off: None,
@@ -1156,7 +1235,7 @@ where
             )
             .into());
         }
-        if p.is_some_and(|p| matches!(p.draft, Side::Lookup(_)) != self.lookups.is_some()) {
+        if p.is_some_and(|p| matches!(p.draft, Side::Lookup(_)) != self.history_drafts.is_some()) {
             return Err("a state saved under one draft put back under the other".into());
         }
         Ok(())
@@ -1176,7 +1255,7 @@ where
         let Some(p) = p else {
             return Ok(());
         };
-        match (&p.draft, &mut self.lookups) {
+        match (&p.draft, &mut self.history_drafts) {
             (Side::Lookup(ctx), Some(l)) => l.unpark(slot, ctx),
             (Side::Mtp(d), None) => {
                 if let Some(spec) = self.spec_mut(slot)? {
@@ -1199,11 +1278,11 @@ where
             .is_some_and(|spec| spec.draft().draft().skipping())
     }
 
-    /// The lookup's table ([`SlotDrafts::lookup`]), for a round of several
-    /// slots' lookup windows (`serve_seats::rounds::pass_rows_lookup`);
+    /// The history draft's table ([`SlotDrafts::lookup`]), for a round of
+    /// several slots' windows (`serve_seats::rounds::pass_rows_history`);
     /// `None` under the MTP draft or none.
-    pub(crate) fn lookups_mut(&mut self) -> Option<&mut Lookups<Session<B>>> {
-        self.lookups.as_mut()
+    pub(crate) fn history_drafts_mut(&mut self) -> Option<&mut HistoryDrafts<Session<B>>> {
+        self.history_drafts.as_mut()
     }
 }
 
@@ -1297,12 +1376,13 @@ where
     }
 }
 
-/// The lookup's round of several slots' windows: each busy slot's context
-/// stood at its slot's position and asked for its one id, then the windows
-/// verified together ([`Session::verify_rounds`]), each context given the
-/// ids its rows kept, as [`Draft::accept`] and [`Draft::stepped`] give them
-/// on one slot. Each slot's chooser is bypassed, as the MTP table's is.
-impl<B> RoundDrafts<B> for Lookups<Session<B>>
+/// The history draft's round of several slots' windows: each busy slot's
+/// context stood at its slot's position and asked for up to the slot's width
+/// of ids, then the windows verified together ([`Session::verify_rounds`]),
+/// each context given the ids its rows kept, as [`Draft::accept`] and
+/// [`Draft::stepped`] give them on one slot. Each slot's chooser is
+/// bypassed, as the MTP table's is.
+impl<B> RoundDrafts<B> for HistoryDrafts<Session<B>>
 where
     B: SlotRows + Prompt + Keep + Rows + Rollback,
     B::Seq: 'static,
@@ -1350,12 +1430,9 @@ where
             let pos = s.pos();
             let l = self.before(s, r.slot, pos as usize, Call::Pass)?;
             l.stand(pos as usize, r.last);
-            let mut ids = vec![r.last];
-            if r.width > 0
-                && let Some(id) = Lookup::propose(l)
-            {
-                ids.push(id);
-            }
+            let mut ids = vec![r.last; 1 + r.width];
+            let n = l.propose_ids(&mut ids[1..]);
+            ids.truncate(1 + n);
             rows.push(ids);
             firsts.push(pos);
         }
@@ -1377,7 +1454,7 @@ where
             .collect();
         let contexts = &mut self.windows;
         Ok(s.verify_rounds(&mut windows, |i, ids, kept| {
-            let l = contexts[slots[i]].lookup_mut();
+            let l = contexts[slots[i]].history_mut();
             ids[..kept].iter().for_each(|&id| l.push(id));
             Ok(())
         })?)
@@ -1459,10 +1536,16 @@ pub(crate) fn print_widths<D, C: Clock, const M: usize>(spec: &mut Speculative<C
 #[cfg(test)]
 mod tests {
     use super::*;
-    use runtime::Out;
+    use runtime::{Out, Recall};
     use std::cell::Cell;
     use std::rc::Rc;
     use std::time::Duration;
+
+    /// The window of the recall draft a seat of an eight-row body serves, and
+    /// the ids its proposal holds: the table is generic in its window, and
+    /// these drive it as that seat's constructor does.
+    const RECALL_ROWS: usize = 8;
+    const RECALL_WIDTH: usize = RECALL_ROWS - 1;
 
     /// A draw takes the card's best read only when it reads no more of a
     /// row's best than the read holds.
@@ -1513,7 +1596,7 @@ mod tests {
         let mut mtp_table = SlotDrafts::<Body38, 2>::none();
         mtp_table.specs.push(None);
         let mut lookup_table = SlotDrafts::<Body38, 2>::none();
-        lookup_table.lookups = Some(Lookups {
+        lookup_table.history_drafts = Some(HistoryDrafts {
             windows: Vec::new(),
             history: None,
             batch: runtime::width::Batch::default(),
@@ -1582,6 +1665,9 @@ mod tests {
     const STEP: Duration = Duration::from_millis(10);
     const VERIFY: Duration = Duration::from_micros(13_500);
     const PROMPT: Duration = Duration::from_millis(40);
+    /// What a verified row yields once an earlier row did not hold the
+    /// stream's id: an id no stream holds.
+    const POISON: u32 = u32::MAX;
 
     /// A target that walks a fixed id stream, the id at position `i` its
     /// `ids[i % len]` and each call's argmax the id at the position after
@@ -1616,7 +1702,7 @@ mod tests {
 
         /// The lookup's prompt call on `slot` of the stream's id at the
         /// target's position.
-        fn begin(&mut self, l: &mut Lookups<Position>, slot: usize) {
+        fn begin(&mut self, l: &mut HistoryDrafts<Position>, slot: usize) {
             let id = self.id(self.pos);
             l.prompt_call(self, slot, &[id], |t| {
                 Ok(t.prompt(&[id], Want::Argmax)?.argmax())
@@ -1626,7 +1712,7 @@ mod tests {
 
         /// The lookup's pass on `slot` from the stream's id at the target's
         /// position.
-        fn pass(&mut self, l: &mut Lookups<Position>, slot: usize) {
+        fn pass(&mut self, l: &mut HistoryDrafts<Position>, slot: usize) {
             let last = self.id(self.pos);
             l.pass(self, slot, last, Taking::Argmax, &mut Vec::new())
                 .unwrap();
@@ -1665,14 +1751,25 @@ mod tests {
     }
 
     impl Verify for Position {
-        const MAX_ROWS: usize = LOOKUP_ROWS;
-        fn verify<const M: usize>(&mut self, _: [u32; M]) -> Result<[u32; M], WidthError> {
+        const MAX_ROWS: usize = RECALL_ROWS;
+        /// Causal: row `r`'s argmax is the stream's id after position
+        /// `at + r` while every row up to it held the stream's own id, and
+        /// `POISON` once one did not, so a pass that keeps what stood past a
+        /// refused row keeps ids no stream holds.
+        fn verify<const M: usize>(&mut self, rows: [u32; M]) -> Result<[u32; M], WidthError> {
             let at = self.pos;
             self.verified = u32::try_from(M).unwrap();
             self.pos += self.verified;
             self.took(self.verify_wall);
+            let mut standing = true;
             Ok(std::array::from_fn(|r| {
-                self.id(at + 1 + u32::try_from(r).unwrap())
+                let r = u32::try_from(r).unwrap();
+                standing &= rows[r as usize] == self.id(at + r);
+                if standing {
+                    self.id(at + 1 + r)
+                } else {
+                    POISON
+                }
             }))
         }
         fn commit(&mut self, accepted: usize) -> Result<(), WidthError> {
@@ -1695,29 +1792,50 @@ mod tests {
         }
     }
 
-    /// The lookup of `slots` slots under the cost mode, by `rule`, on
-    /// `clock`.
-    fn lookups(slots: usize, rule: runtime::Rule, clock: &Rc<Cell<Duration>>) -> Lookups<Position> {
-        let window = |_| -> Box<dyn LookupWindow<Position>> {
-            Box::new(Speculative::<_, LOOKUP_ROWS>::new(
-                <Lookup as Chosen<Position>>::choosing_by(
-                    Lookup::new(),
-                    WidthMode::Cost,
-                    rule,
-                    Shared(Rc::clone(clock)),
-                )
-                .unwrap(),
+    /// `slots` windows of the history draft `draft` makes (one a slot), `M`
+    /// rows each, under `mode` by `rule`, on `clock`.
+    fn table<D, const M: usize>(
+        slots: usize,
+        draft: impl Fn() -> D,
+        (mode, rule): (WidthMode, Rule),
+        clock: &Rc<Cell<Duration>>,
+    ) -> HistoryDrafts<Position>
+    where
+        D: Draft<Position> + HistoryDraft + 'static,
+        Window<M>: Widths,
+    {
+        let window = |_| -> Box<dyn HistoryWindow<Position>> {
+            Box::new(Speculative::<_, M>::new(
+                <D as Chosen<Position>>::choosing_by(draft(), mode, rule, Shared(Rc::clone(clock)))
+                    .unwrap(),
             ))
         };
-        Lookups {
+        HistoryDrafts {
             windows: (0..slots).map(window).collect(),
             history: None,
             batch: runtime::width::Batch::default(),
         }
     }
 
+    /// The lookup of `slots` slots under the cost mode, by `rule`, on
+    /// `clock`.
+    fn lookups(slots: usize, rule: Rule, clock: &Rc<Cell<Duration>>) -> HistoryDrafts<Position> {
+        table::<Lookup, LOOKUP_ROWS>(slots, Lookup::new, (WidthMode::Cost, rule), clock)
+    }
+
+    /// The recall draft of `slots` slots as a seat serves it, every width
+    /// verified (`Fixed`), on `clock`.
+    fn recalls(slots: usize, clock: &Rc<Cell<Duration>>) -> HistoryDrafts<Position> {
+        table::<Recall<RECALL_WIDTH>, RECALL_ROWS>(
+            slots,
+            Recall::served,
+            (WidthMode::Fixed, Recall::<RECALL_WIDTH>::RULE),
+            clock,
+        )
+    }
+
     /// What `slot`'s chooser's gate stands on.
-    fn gate(l: &Lookups<Position>, slot: usize) -> runtime::width::GateState {
+    fn gate(l: &HistoryDrafts<Position>, slot: usize) -> runtime::width::GateState {
         l.windows[slot].gate_state()
     }
 
@@ -1746,7 +1864,7 @@ mod tests {
         let mut l = lookups(1, Lookup::RULE, &clock);
         t.begin(&mut l, 0);
         t.begin(&mut l, 0);
-        assert_eq!(l.windows[0].lookup().context(), &ids[..3]);
+        assert_eq!(l.windows[0].history().context(), &ids[..3]);
     }
 
     #[test]
@@ -1769,7 +1887,7 @@ mod tests {
             let choosing = <Lookup as Chosen<Position>>::choosing_by(
                 Lookup::new(),
                 WidthMode::Cost,
-                runtime::Rule {
+                Rule {
                     min_timings: 1,
                     ..Lookup::RULE
                 },
@@ -1796,7 +1914,7 @@ mod tests {
     }
 
     /// A pass's wall is read as its width's cost, whatever a call between
-    /// it and its slot's next pass does ([`LookupWindow::pass`]), and no
+    /// it and its slot's next pass does ([`HistoryWindow::pass`]), and no
     /// such call's wall is: nothing, a plain step back to where the pass
     /// ended after a cut (a request whose prompt the cache holds but its
     /// last id), a prompt call back to it, a reset or a state put back of
@@ -1805,7 +1923,7 @@ mod tests {
     /// plain step.
     #[test]
     fn a_pass_reads_its_own_wall_alone() {
-        type Between = fn(&mut Lookups<Position>, &mut Position, &mut Position);
+        type Between = fn(&mut HistoryDrafts<Position>, &mut Position, &mut Position);
         let cases: [(&str, Between); 6] = [
             ("nothing", |_, _, _| {}),
             ("a plain step", |l, t, _| {
@@ -1834,7 +1952,7 @@ mod tests {
         let mut wrong = Vec::new();
         for (what, between) in cases {
             let clock = Rc::new(Cell::new(Duration::ZERO));
-            let rule = runtime::Rule {
+            let rule = Rule {
                 min_timings: 1,
                 ..Lookup::RULE
             };
@@ -1864,7 +1982,7 @@ mod tests {
     }
 
     /// The server's stop prints every slot's record of its last request
-    /// ([`Lookups::close`]): no call follows that request to close its
+    /// ([`HistoryDrafts::close`]): no call follows that request to close its
     /// chooser out, and without the stop its passes go unprinted.
     #[test]
     fn the_stop_prints_every_slots_last_request() {
@@ -1921,5 +2039,201 @@ mod tests {
                 "slot {slot}: the gate stays open, {state:?}"
             );
         }
+    }
+
+    /// A stream whose id at position `i` is `phrase[i % phrase.len()]` for
+    /// the first `n` positions, then `tail` made after: two such streams
+    /// agree below `n` and part there, as a sequence that was cut back and
+    /// went on differently does.
+    fn stream(phrase: &[u32], n: usize, tail: u32, len: usize) -> Rc<[u32]> {
+        (0..len)
+            .map(|i| {
+                if i < n {
+                    phrase[i % phrase.len()]
+                } else {
+                    tail + u32::try_from(i).unwrap()
+                }
+            })
+            .collect()
+    }
+
+    /// One pass on `slot` from the stream's id at the target's position: the
+    /// ids it kept and what it drafted.
+    fn passed(
+        t: &mut Position,
+        l: &mut HistoryDrafts<Position>,
+        slot: usize,
+    ) -> (Drafted, Vec<u32>) {
+        let last = t.id(t.pos);
+        let mut out = Vec::new();
+        let drafted = l.pass(t, slot, last, Taking::Argmax, &mut out).unwrap();
+        (drafted, out)
+    }
+
+    const PHRASE: [u32; 10] = [7, 3, 9, 4, 8, 1, 6, 2, 5, 0];
+
+    /// The phrase repeated, every `every`th position (the last of each run)
+    /// an id the phrase never holds: a stream that a draft of the history
+    /// follows for a while and is refused on.
+    fn glitched(phrase: &[u32], every: usize, len: usize) -> Rc<[u32]> {
+        (0..len)
+            .map(|i| {
+                if i % every == every - 1 {
+                    9000 + u32::try_from(i).unwrap()
+                } else {
+                    phrase[i % phrase.len()]
+                }
+            })
+            .collect()
+    }
+
+    /// The recall draft behind the one owner keeps the target's own ids
+    /// whatever it proposed (the kept ids are the plain stream's, pass after
+    /// pass, the refused rows' ids never kept), proposes nothing before its
+    /// context holds a match, and then proposes its whole width and has it
+    /// kept until the stream breaks the phrase, where the pass keeps what
+    /// stood and no more. Mutants: a kept id past what the pass verified or
+    /// past a refused row, a proposal short of the width, one before any
+    /// match.
+    #[test]
+    fn a_recall_window_keeps_the_streams_own_ids_and_drafts_its_width() {
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        let ids = glitched(&PHRASE, 23, 4096);
+        let mut t = Position::new(&ids, &clock);
+        let mut l = recalls(1, &clock);
+        t.begin(&mut l, 0);
+        assert_eq!(l.rows(), RECALL_ROWS);
+        assert_eq!(l.kind(), "recall");
+        let (mut got, mut passes, mut drafted_at) = (Vec::new(), 0, Vec::new());
+        while got.len() < 200 {
+            let (d, out) = passed(&mut t, &mut l, 0);
+            drafted_at.push(d);
+            got.extend(out);
+            passes += 1;
+        }
+        let want: Vec<u32> = (2..2 + got.len()).map(|i| ids[i]).collect();
+        assert_eq!(got, want, "the kept ids are the stream's own");
+        assert_eq!(
+            drafted_at[0],
+            Drafted::default(),
+            "no match yet, no proposal"
+        );
+        let whole = Drafted {
+            proposed: RECALL_WIDTH,
+            accepted: RECALL_WIDTH,
+        };
+        assert!(
+            drafted_at.contains(&whole),
+            "a run of the phrase is matched and its whole width kept: {drafted_at:?}"
+        );
+        assert!(
+            drafted_at
+                .iter()
+                .any(|d| d.proposed > 0 && d.accepted < d.proposed),
+            "the stream breaks the phrase and a proposal is refused: {drafted_at:?}"
+        );
+        assert!(
+            drafted_at.iter().all(|d| d.accepted <= d.proposed),
+            "{drafted_at:?}"
+        );
+        assert!(
+            passes * 2 < got.len(),
+            "{passes} passes kept {} ids: the draft pays",
+            got.len()
+        );
+    }
+
+    /// A target that is cut back and goes on differently leaves no id of the
+    /// tail it left in the draft's context: the context follows the
+    /// positions the calls stand at. Mutant: a pass that does not stand its
+    /// context at the target's position keeps the old tail.
+    #[test]
+    fn a_cut_leaves_no_stale_tail_in_a_recall_context() {
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        let cut = 14;
+        let first = stream(&PHRASE, usize::MAX, 0, 4096);
+        let then = stream(&PHRASE, cut, 1000, 4096);
+        let mut t = Position::new(&first, &clock);
+        let mut l = recalls(1, &clock);
+        t.begin(&mut l, 0);
+        while (t.pos() as usize) < cut + 12 {
+            passed(&mut t, &mut l, 0);
+        }
+        t.cut(u32::try_from(cut).unwrap()).unwrap();
+        t.ids = Rc::clone(&then);
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            got.extend(passed(&mut t, &mut l, 0).1);
+        }
+        let ctx = l.windows[0].history().context().to_vec();
+        assert_eq!(
+            ctx[..],
+            then[..ctx.len()],
+            "the context is the new sequence"
+        );
+        assert_eq!(
+            got[..],
+            then[cut + 1..cut + 1 + got.len()],
+            "and its ids kept"
+        );
+    }
+
+    /// A state put back as a slot's context (a saved side) is the context
+    /// the draft then proposes from, whichever history draft saved it: what
+    /// the lookup parked puts back under the recall draft and the reverse,
+    /// and the table proposes what a fresh one built over the same ids
+    /// does. Mutants: a put back that starts the context over; one that
+    /// leaves the tables as they were.
+    #[test]
+    fn a_state_put_back_is_the_context_a_recall_draft_proposes_from() {
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        let ids = stream(&PHRASE, usize::MAX, 0, 4096);
+        let mut t = Position::new(&ids, &clock);
+        let mut lookup = lookups(1, Lookup::RULE, &clock);
+        t.begin(&mut lookup, 0);
+        for _ in 0..30 {
+            passed(&mut t, &mut lookup, 0);
+        }
+        let saved = lookup.park(0).unwrap();
+        assert!(saved.len() > 30, "the lookup held the sequence");
+        let mut recall = recalls(2, &clock);
+        // Slot 1 holds another sequence; slot 0 takes the saved state.
+        recall.unpark(1, &[1, 2, 3, 1, 2]).unwrap();
+        recall.unpark(0, &saved).unwrap();
+        assert_eq!(recall.park(0).unwrap(), saved);
+        let mut fresh = Recall::<RECALL_WIDTH>::served();
+        fresh.rebuild(&saved);
+        let (mut want, mut got) = ([0u32; RECALL_WIDTH], [0u32; RECALL_WIDTH]);
+        let w = fresh.propose_ids(&mut want);
+        let g = recall.windows[0].history().propose_ids(&mut got);
+        assert_eq!((g, got), (w, want), "the same ids from the same context");
+        assert_eq!(w, RECALL_WIDTH, "the saved sequence is a periodic match");
+        assert_eq!(recall.park(1).unwrap(), [1, 2, 3, 1, 2], "slot 1 untouched");
+        let back = recall.park(0).unwrap();
+        lookup.unpark(0, &back).unwrap();
+        assert_eq!(lookup.park(0).unwrap(), saved, "and the other way");
+    }
+
+    /// `/props` names the history draft the table holds and its width.
+    #[test]
+    fn props_name_the_history_draft_and_its_width() {
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        let rows = |l: &HistoryDrafts<Position>| (l.kind(), l.rows());
+        let (lookup, recall) = (lookups(1, Lookup::RULE, &clock), recalls(1, &clock));
+        assert_eq!(rows(&lookup), ("lookup", 2));
+        assert_eq!(rows(&recall), ("recall", RECALL_ROWS));
+        let drafts = |p: EngineProps| p.draft.unwrap();
+        let (lookup, recall) = (
+            drafts(lookup.props(EngineProps::default())),
+            drafts(recall.props(EngineProps::default())),
+        );
+        assert_eq!(
+            (recall.model.as_str(), recall.kind.as_deref(), recall.n_max),
+            ("recall", Some("recall"), Some(7))
+        );
+        assert_eq!(
+            (lookup.model.as_str(), lookup.kind.as_deref(), lookup.n_max),
+            ("lookup", Some("lookup"), Some(1))
+        );
     }
 }

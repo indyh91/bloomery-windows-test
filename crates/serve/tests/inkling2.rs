@@ -12,7 +12,7 @@ use common::{msg, post, start_templated, tool_call as call};
 use serde_json::{Value, json};
 use serve::callstream::CallPiece;
 use serve::dsml::{ChatParser, MarkupError, Message, ToolFormat, Tools};
-use serve::inkling::InklingError;
+use serve::inkling::{ANSWER, InklingError};
 use serve::reasoning::ReasoningFormat;
 use serve::{ChatTemplate, ScriptedEngine};
 
@@ -420,8 +420,129 @@ fn hw_inkling2_templates_render_as_the_reference() {
                 continue;
             }
             assert_eq!(r.status, 200, "{key} {}: {}", case["name"], r.body);
-            assert_eq!(r.json()["prompt"], case["prompt"], "{key} {}", case["name"]);
+            // PIN(2026-11-27): the reference renders the template alone; the server ends the
+            // prompt of a request for no thinking in the answer block, which the template does not
+            // write (`hw_inkling2_thinking_off_ends_the_prompt_in_the_answer_block`).
+            let ends = if case["body"]["reasoning_effort"] == "none" {
+                ANSWER
+            } else {
+                ""
+            };
+            let want = format!("{}{ends}", case["prompt"].as_str().expect("a prompt"));
+            assert_eq!(r.json()["prompt"], json!(want), "{key} {}", case["name"]);
         }
+    }
+}
+
+/// The reference's render of the case `name` of the template `key` (`mini` or `small`).
+fn reference(key: &str, name: &str) -> String {
+    let fixture: Value = serde_json::from_str(RENDERS).expect("fixture JSON");
+    fixture["templates"][key]["cases"]
+        .as_array()
+        .expect("cases")
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or_else(|| panic!("{key}: no case {name}"))["prompt"]
+        .as_str()
+        .expect("a prompt")
+        .to_owned()
+}
+
+/// A request for no thinking ends the prompt in the answer block: `reasoning_effort: "none"`,
+/// `enable_thinking: false` (top level and in `chat_template_kwargs`), a kwargs `reasoning_effort`
+/// of `"none"` and `reasoning_budget: 0` each render the template's effort-0 prompt and then
+/// `<|message_model|><|content_text|>`, the template's own start of an assistant turn that is
+/// only text, so the model writes no thinking block. The template writes no such prompt itself
+/// (it ends at the last message and the model opens its own block, thinking among them), and a
+/// request that asks for thinking or for nothing renders as the template does, byte for byte, as
+/// does one that asks for no generation prompt. Mutant: a server that appends nothing renders the
+/// effort-0 prompt alone for each spelling.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_inkling2_thinking_off_ends_the_prompt_in_the_answer_block() {
+    for (key, template) in [("mini", MINI), ("small", SMALL)] {
+        let addr = start("", template);
+        let prompt = |extra: &Value| -> String {
+            let mut body = json!({"messages": [{"role": "user", "content": "Hello"}]});
+            body.as_object_mut()
+                .expect("an object")
+                .extend(extra.as_object().expect("an object").clone());
+            let r = post(addr, "/apply-template", &body);
+            assert_eq!(r.status, 200, "{key} {extra}: {}", r.body);
+            r.json()["prompt"].as_str().expect("a prompt").to_owned()
+        };
+        let stop = format!("{}{ANSWER}", reference(key, "effort none"));
+        for extra in [
+            json!({"reasoning_effort": "none"}),
+            json!({"chat_template_kwargs": {"enable_thinking": false}}),
+            json!({"enable_thinking": false}),
+            json!({"chat_template_kwargs": {"reasoning_effort": "none"}}),
+            json!({"reasoning_budget": 0}),
+            json!({"reasoning_effort": "none", "enable_thinking": false, "reasoning_budget": 0}),
+        ] {
+            assert_eq!(prompt(&extra), stop, "{key} {extra}");
+        }
+        for (name, extra) in [
+            ("a user turn", json!({})),
+            ("a user turn", json!({"enable_thinking": true})),
+            ("a user turn", json!({"reasoning_budget": -1})),
+            ("a user turn", json!({"reasoning_budget": null})),
+            ("effort low", json!({"reasoning_effort": "low"})),
+            ("effort max", json!({"reasoning_effort": "max"})),
+        ] {
+            assert_eq!(prompt(&extra), reference(key, name), "{key} {extra}");
+        }
+        assert_eq!(
+            prompt(&json!({"reasoning_effort": "none", "add_generation_prompt": false})),
+            reference(key, "effort none"),
+            "{key}: no generation prompt asked"
+        );
+    }
+}
+
+/// A request that may open a call takes no answer block: a forced call writes its own header and
+/// a JSON document its own text, and a `tool_choice: "auto"` request (or none given) with tools
+/// is a model free to open a call, which the answer block (a text block) would take the slot of.
+/// Under `reasoning_effort: "none"` they render the effort-0 prompt alone, and the model thinks
+/// as that prompt lets it. A request that reads no call (`tool_choice: "none"`, no tools) still
+/// ends in the answer block. Mutant: a server that appends the block whatever the program leaves
+/// a forced call's header after it; one that appends it to a `tool_choice: "auto"` request
+/// cuts the model's call off (`hw_inkling2_a_thinking_off_request_with_tools_may_think_and_call`).
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_inkling2_a_request_that_may_call_gets_no_answer_block() {
+    let addr = start("", MINI);
+    let prompt = |extra: Value| -> String {
+        let mut body = json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "tools": tools(),
+            "reasoning_effort": "none",
+        });
+        body.as_object_mut()
+            .expect("an object")
+            .extend(extra.as_object().expect("an object").clone());
+        let r = post(addr, "/apply-template", &body);
+        assert_eq!(r.status, 200, "{extra}: {}", r.body);
+        r.json()["prompt"].as_str().expect("a prompt").to_owned()
+    };
+    // PIN(2026-11-29): lead decision — a request with tools that the server scans for calls
+    // (`{}` and `auto`) renders the effort-0 prompt alone; it ended in the answer block, which
+    // took the slot where the model opens its call. A request that reads no call keeps the block.
+    for extra in [
+        json!({"tool_choice": "required"}),
+        json!({"tool_choice": {"type": "function", "function": {"name": "get_weather"}}}),
+        json!({"response_format": {"type": "json_object"}}),
+        json!({}),
+        json!({"tool_choice": "auto"}),
+    ] {
+        let p = prompt(extra.clone());
+        assert!(p.contains("Thinking effort level: 0<"), "{extra}: {p}");
+        assert!(!p.ends_with(ANSWER), "{extra}: {p}");
+    }
+    for extra in [json!({"tool_choice": "none"}), json!({"tools": []})] {
+        let p = prompt(extra.clone());
+        assert!(p.contains("Thinking effort level: 0<"), "{extra}: {p}");
+        assert!(p.ends_with(ANSWER), "{extra}: {p}");
     }
 }
 
@@ -546,32 +667,13 @@ fn hw_inkling2_tool_choice_none_reads_no_call() {
             let mut body = common::tool_body(tools(), stream);
             body["tool_choice"] = json!("none");
             let r = post(addr, "/v1/chat/completions", &body);
-            assert_eq!(r.status, 200, "{}", r.body);
-            let (finish, reasoning, content, calls) = if stream {
-                let (f, m) = common::fold_stream(&r.body, &[]).expect("no error event");
-                (
-                    f,
-                    m["reasoning_content"].clone(),
-                    m["content"].clone(),
-                    m["calls"].as_array().expect("calls").len(),
-                )
-            } else {
-                let v = r.json();
-                let c = &v["choices"][0];
-                let m = &c["message"];
-                (
-                    c["finish_reason"].clone(),
-                    m["reasoning_content"].clone(),
-                    m["content"].clone(),
-                    m["tool_calls"].as_array().map_or(0, Vec::len),
-                )
-            };
+            let (finish, reasoning, content, calls) = message_of(&r, stream, &[]);
             assert_eq!(
-                (finish, reasoning, content, calls),
+                (finish, reasoning.as_str(), content.as_str(), calls.len()),
                 (
                     json!("stop"),
-                    json!("The user wants the weather."),
-                    json!(format!("Checking.{call}")),
+                    "The user wants the weather.",
+                    format!("Checking.{call}").as_str(),
                     0
                 ),
                 "stream {stream}"
@@ -592,5 +694,488 @@ fn hw_inkling2_malformed_call_is_an_api_error() {
         |stream| common::unwatched(common::tool_body(tools(), stream)),
         "tool-call markup: tool call 0 (get_time) is not the template's call body: \"{\\\"name\\\":\\\"o\"",
         |body| common::fold_stream(body, &[]),
+    );
+}
+
+/// The message a chat answer carries as `(finish, reasoning, content, calls)`, whole or streamed.
+fn message_of(
+    r: &common::Reply,
+    stream: bool,
+    markup: &[&str],
+) -> (Value, String, String, Vec<Value>) {
+    assert_eq!(r.status, 200, "{}", r.body);
+    if stream {
+        let (finish, m) = common::fold_stream(&r.body, markup).expect("no error event");
+        return (
+            finish,
+            m["reasoning_content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            m["content"].as_str().unwrap_or_default().to_owned(),
+            m["calls"].as_array().cloned().unwrap_or_default(),
+        );
+    }
+    let v = r.json();
+    let c = &v["choices"][0];
+    let m = &c["message"];
+    (
+        c["finish_reason"].clone(),
+        m["reasoning_content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        m["content"].as_str().unwrap_or_default().to_owned(),
+        m["tool_calls"]
+            .as_array()
+            .map(|a| a.iter().map(|tc| tc["function"].clone()).collect())
+            .unwrap_or_default(),
+    )
+}
+
+/// A reply to a prompt that ends in the answer block is content from its first byte: the model
+/// is already inside a text block, so its text is the block's and its `<|end_message|>` closes it
+/// (it is no content), and a call block after it is not stopped: the request reads no call
+/// (`tool_choice: "none"`, the one request with tools that ends in the block), so the block stays
+/// in `content` as the model wrote it, streamed and not. Mutant: a parser that starts between
+/// blocks leaves the block's end in the content; a stop on any block header cuts the call block
+/// out of it.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_inkling2_a_reply_in_the_answer_block_is_content() {
+    let call = format!(
+        "{H}get_weather<|content_invoke_tool_json|>{{\"name\":\"get_weather\",\"args\":\
+         {{\"city\":\"Paris\"}}}}{E}"
+    );
+    for stream in [false, true] {
+        let addr = start(&format!("Hello!{E}"), MINI);
+        let mut body = plain_body(stream);
+        body["reasoning_effort"] = json!("none");
+        let (finish, reasoning, content, calls) =
+            message_of(&post(addr, "/v1/chat/completions", &body), stream, &[H, E]);
+        assert_eq!(
+            (finish, reasoning.as_str(), content.as_str(), calls.len()),
+            (json!("stop"), "", "Hello!", 0),
+            "stream {stream}"
+        );
+
+        let addr = start(&format!("On it.{E}{call}"), MINI);
+        let mut body = common::tool_body(tools(), stream);
+        body["reasoning_effort"] = json!("none");
+        body["tool_choice"] = json!("none");
+        let (finish, reasoning, content, calls) =
+            message_of(&post(addr, "/v1/chat/completions", &body), stream, &[]);
+        assert_eq!(
+            (finish, reasoning.as_str(), content.as_str(), calls.len()),
+            (json!("stop"), "", format!("On it.{call}").as_str(), 0),
+            "stream {stream}"
+        );
+    }
+}
+
+/// A request for no thinking ends where its answer block ends: the model's next block being a
+/// thinking block (it thinks after the answer it was asked to give straight) or another text block
+/// (the answer again) is cut, so `content` is the answer block's text alone, `reasoning_content`
+/// is empty and the finish is `stop`, streamed and not; on `/v1/messages` the stop is the turn's
+/// `end_turn` with no `stop_sequence`, while a stop sequence the client sent still reports as
+/// one. Without the request for no thinking the same blocks are the reply's reasoning and
+/// content (`hw_inkling2_reply_splits_into_blocks`), and a call block after the answer is not
+/// stopped (`hw_inkling2_a_reply_in_the_answer_block_is_content`). Mutant: a server that does not
+/// stop answers `BD` and the thinking as reasoning, and `AA`; one that stops on the thinking
+/// block alone answers `AA`; one that reports the server's stop as a `stop_sequence` answers it
+/// on `/v1/messages`.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_inkling2_a_thinking_off_reply_ends_where_its_answer_block_ends() {
+    let thinks =
+        format!("B{E}{H}<|content_thinking|>The user wants a letter. D.{E}{H}<|content_text|>D{E}");
+    let again = format!("A{E}{H}<|content_text|>A{E}");
+    for (name, reply, answer) in [("think", &thinks, "B"), ("again", &again, "A")] {
+        for stream in [false, true] {
+            let addr = start(reply, MINI);
+            let mut body = plain_body(stream);
+            body["reasoning_effort"] = json!("none");
+            let (finish, reasoning, content, calls) =
+                message_of(&post(addr, "/v1/chat/completions", &body), stream, &[H, E]);
+            assert_eq!(
+                (finish, reasoning.as_str(), content.as_str(), calls.len()),
+                (json!("stop"), "", answer, 0),
+                "{name}, stream {stream}"
+            );
+        }
+        let addr = start(reply, MINI);
+        let r = post(
+            addr,
+            "/v1/messages",
+            &json!({
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "thinking": {"type": "disabled"},
+            }),
+        );
+        assert_eq!(r.status, 200, "{name}: {}", r.body);
+        let v = r.json();
+        assert_eq!(
+            (&v["content"], &v["stop_reason"], &v["stop_sequence"]),
+            (
+                &json!([{"type": "text", "text": answer}]),
+                &json!("end_turn"),
+                &Value::Null
+            ),
+            "{name}: {v}"
+        );
+    }
+    let addr = start(&format!("Hello X more{E}"), MINI);
+    let r = post(
+        addr,
+        "/v1/messages",
+        &json!({
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"type": "disabled"},
+            "stop_sequences": ["X"],
+        }),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    assert_eq!(
+        (&v["stop_reason"], &v["stop_sequence"]),
+        (&json!("stop_sequence"), &json!("X")),
+        "{v}"
+    );
+}
+
+/// A request for no thinking that carries tools may think and then call: the prompt the engine
+/// receives is the template's effort-0 render with no answer block (the chat request's prompt ids
+/// are the ones `/apply-template` renders, the answer block's two ids missing), where a request
+/// with no tools still ends in the block; so a reply that thinks and then calls is served as
+/// `reasoning_content` and `tool_calls` (the finish `tool_calls`), streamed and not, on every way
+/// to ask for no thinking, on both templates, on `/v1/messages` (`thinking: disabled`, and an
+/// `enabled` budget of 0) and on `/v1/responses` (`reasoning.effort: "none"`). A budget of 0 is the
+/// switch there, not a refusal, and any other budget is still a 400. Mutant: a server that ends a
+/// request with tools in the answer block stops the reply at its thinking block (no call, empty
+/// reasoning) and renders the block's two ids; one that never appends it renders a request with
+/// no tools without the block.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_inkling2_a_thinking_off_request_with_tools_may_think_and_call() {
+    let call = format!(
+        "{H}get_weather<|content_invoke_tool_json|>{{\"name\":\"get_weather\",\"args\":\
+         {{\"city\":\"Paris\"}}}}{E}"
+    );
+    let thinks = "The user wants the weather in Paris. I call get_weather.";
+    let reply = format!("{H}<|content_thinking|>{thinks}{E}{call}");
+    let want_call = json!({"name": "get_weather", "arguments": r#"{"city":"Paris"}"#});
+    let offs = [
+        json!({"reasoning_effort": "none"}),
+        json!({"chat_template_kwargs": {"enable_thinking": false}}),
+        json!({"enable_thinking": false}),
+        json!({"reasoning_budget": 0}),
+    ];
+    for template in [MINI, SMALL] {
+        for stream in [false, true] {
+            for off in &offs {
+                let addr = start(&reply, template);
+                let mut body = common::tool_body(tools(), stream);
+                body.as_object_mut()
+                    .expect("an object")
+                    .extend(off.as_object().expect("an object").clone());
+                let (finish, reasoning, content, calls) =
+                    message_of(&post(addr, "/v1/chat/completions", &body), stream, &[H, E]);
+                assert_eq!(
+                    (finish, reasoning.as_str(), content.as_str(), &calls),
+                    (json!("tool_calls"), thinks, "", &vec![want_call.clone()]),
+                    "{off}, stream {stream}"
+                );
+            }
+        }
+    }
+
+    // The prompt the engine receives: what the chat request holds is what `/apply-template`
+    // renders for it, and only the request that reads no call ends in the answer block.
+    let addr = start(&reply, MINI);
+    let seen = |extra: Value| -> (u64, usize, bool) {
+        let mut body = common::tool_body(tools(), false);
+        body["reasoning_effort"] = json!("none");
+        body["max_tokens"] = json!(64);
+        body.as_object_mut()
+            .expect("an object")
+            .extend(extra.as_object().expect("an object").clone());
+        let r = post(addr, "/v1/chat/completions", &body);
+        assert_eq!(r.status, 200, "{extra}: {}", r.body);
+        let held = r.json()["usage"]["prompt_tokens"].as_u64().expect("usage");
+        body["return_prompt_ids"] = json!(true);
+        let a = post(addr, "/apply-template", &body);
+        assert_eq!(a.status, 200, "{extra}: {}", a.body);
+        let a = a.json();
+        let ids = a["prompt_ids"].as_array().expect("prompt ids").len();
+        (
+            held,
+            ids,
+            a["prompt"].as_str().expect("a prompt").ends_with(ANSWER),
+        )
+    };
+    let (held, ids, ends) = seen(json!({}));
+    assert_eq!((held, ends), (ids as u64, false), "tools: auto");
+    let (held, ids_none, ends) = seen(json!({"tool_choice": "none"}));
+    assert_eq!(
+        (held, ends),
+        (ids_none as u64, true),
+        "tools: tool_choice none"
+    );
+    assert!(ids_none > ids, "the block adds ids: {ids_none} vs {ids}");
+    let (held, ids_plain, ends) = seen(json!({"tools": null}));
+    assert_eq!((held, ends), (ids_plain as u64, true), "no tools");
+    assert!(ids_plain < ids, "the tools' own text: {ids_plain} vs {ids}");
+
+    // `/v1/messages`: `thinking: disabled`, and an enabled budget of 0, are thinking off.
+    let anthropic_tools = json!([{"name": "get_weather", "input_schema": {"type": "object",
+        "properties": {"city": {"type": "string"}}}}]);
+    for thinking in [
+        json!({"type": "disabled"}),
+        json!({"type": "enabled", "budget_tokens": 0}),
+    ] {
+        let r = post(
+            addr,
+            "/v1/messages",
+            &json!({
+                "max_tokens": 400,
+                "messages": [{"role": "user", "content": "Weather in Paris?"}],
+                "tools": anthropic_tools,
+                "thinking": thinking,
+            }),
+        );
+        assert_eq!(r.status, 200, "{thinking}: {}", r.body);
+        let v = r.json();
+        assert_eq!(
+            (&v["stop_reason"], &v["stop_sequence"]),
+            (&json!("tool_use"), &Value::Null),
+            "{thinking}: {v}"
+        );
+        let blocks = v["content"].as_array().expect("content");
+        assert_eq!(
+            blocks.iter().map(|b| b["type"].clone()).collect::<Vec<_>>(),
+            vec![json!("thinking"), json!("tool_use")],
+            "{thinking}: {v}"
+        );
+        assert_eq!(blocks[0]["thinking"], json!(thinks), "{thinking}");
+        assert_eq!(blocks[1]["input"], json!({"city": "Paris"}), "{thinking}");
+    }
+
+    // `/v1/responses`: `reasoning.effort: "none"` is thinking off.
+    let r = post(
+        addr,
+        "/v1/responses",
+        &json!({
+            "input": "Weather in Paris?",
+            "reasoning": {"effort": "none"},
+            "tools": [{"type": "function", "name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}],
+            "max_output_tokens": 400,
+        }),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    let call_item = v["output"]
+        .as_array()
+        .expect("output")
+        .iter()
+        .find(|i| i["type"] == "function_call")
+        .unwrap_or_else(|| panic!("no function_call: {v}"));
+    assert_eq!(
+        (&call_item["name"], &call_item["arguments"]),
+        (&json!("get_weather"), &json!(r#"{"city":"Paris"}"#)),
+        "{v}"
+    );
+
+    // A budget other than 0 is still refused, tools or not.
+    let mut body = common::tool_body(tools(), false);
+    body["reasoning_budget"] = json!(5);
+    let r = post(addr, "/v1/chat/completions", &body);
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(
+        r.body.contains("reasoning_budget 5 is not supported"),
+        "{}",
+        r.body
+    );
+}
+
+/// `reasoning_budget` on Inkling 2 is 0 or -1: its thinking is a block of its own that the budget
+/// tracker (which reads `<think>` spans) cannot see, so a budget of 0 is the request for no
+/// thinking (the prompt ends in the answer block and the reply is content), -1 and no budget leave
+/// the model unrestricted, and any other budget is a 400 naming the field, on chat and on
+/// `/completion`, where a prompt that already ends in the answer block takes any budget as moot.
+/// Mutant: a server that accepts the budget answers 200 and never spends it.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_inkling2_a_budget_is_zero_or_refused() {
+    let addr = start(&format!("Hello!{E}"), MINI);
+    let chat = |extra: Value| {
+        let mut body = plain_body(false);
+        body.as_object_mut()
+            .expect("an object")
+            .extend(extra.as_object().expect("an object").clone());
+        post(addr, "/v1/chat/completions", &body)
+    };
+    let (_, reasoning, content, _) =
+        message_of(&chat(json!({"reasoning_budget": 0})), false, &[H, E]);
+    assert_eq!((reasoning.as_str(), content.as_str()), ("", "Hello!"));
+    for extra in [
+        json!({"reasoning_budget": -1}),
+        json!({"reasoning_budget": null}),
+    ] {
+        let r = chat(extra.clone());
+        assert_eq!(r.status, 200, "{extra}: {}", r.body);
+    }
+    let r = chat(json!({"reasoning_budget": 5}));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(
+        r.body.contains("reasoning_budget 5 is not supported")
+            && r.body.contains("\"param\":\"reasoning_budget\""),
+        "{}",
+        r.body
+    );
+    // A program that starts at once takes no budget on any family, and a request that asks for no
+    // generation prompt leaves no prompt to end in the answer block.
+    for extra in [
+        json!({"reasoning_budget": 0, "response_format": {"type": "json_object"}}),
+        json!({"reasoning_budget": 0, "tools": tools(), "tool_choice": "required"}),
+    ] {
+        let r = chat(extra.clone());
+        assert_eq!(r.status, 400, "{extra}: {}", r.body);
+        assert!(
+            r.body
+                .contains("reasoning_budget is not supported with structured output"),
+            "{extra}: {}",
+            r.body
+        );
+    }
+    let r = chat(json!({"reasoning_budget": 0, "add_generation_prompt": false}));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(
+        r.body.contains("reasoning_budget 0 is not supported")
+            && r.body
+                .contains("a chat request that asks for a generation prompt"),
+        "{}",
+        r.body
+    );
+    let raw = |prompt: &str| {
+        post(
+            addr,
+            "/completion",
+            &json!({"prompt": prompt, "n_predict": 4, "reasoning_budget": 3}),
+        )
+    };
+    let r = raw("<|message_user|><|content_text|>Hi<|end_message|>");
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(
+        r.body.contains("reasoning_budget 3 is not supported"),
+        "{}",
+        r.body
+    );
+    let r = raw(&format!(
+        "<|message_user|><|content_text|>Hi<|end_message|>{ANSWER}"
+    ));
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+/// `/v1/messages/count_tokens`' `input_tokens` for a request body whose `extra` fields are added
+/// to one user message.
+fn counted(addr: std::net::SocketAddr, extra: Value) -> u64 {
+    let mut body = json!({"messages": [{"role": "user", "content": "Hello"}]});
+    body.as_object_mut()
+        .expect("an object")
+        .extend(extra.as_object().expect("an object").clone());
+    let r = post(addr, "/v1/messages/count_tokens", &body);
+    assert_eq!(r.status, 200, "{extra}: {}", r.body);
+    r.json()["input_tokens"].as_u64().expect("input_tokens")
+}
+
+/// Anthropic's `thinking: {"type": "disabled"}` is thinking off like the chat path's other
+/// switches: the prompt it renders is the one `chat_template_kwargs.enable_thinking: false`
+/// renders (the effort-0 prompt that ends in the answer block, counted by `count_tokens`), the
+/// reply is a text block from its first byte with no thinking block before it, and one that
+/// also sends `enable_thinking: true` in the kwargs is a 400 naming both. Mutant: a conversion
+/// that drops `disabled` leaves the prompt as it was, so the count moves and the block's end
+/// stays in the reply's text.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_inkling2_messages_thinking_disabled_is_thinking_off() {
+    let addr = start(&format!("Hello!{E}"), MINI);
+    let ask = |extra: Value| {
+        let mut body =
+            json!({"max_tokens": 64, "messages": [{"role": "user", "content": "Hello"}]});
+        body.as_object_mut()
+            .expect("an object")
+            .extend(extra.as_object().expect("an object").clone());
+        post(addr, "/v1/messages", &body)
+    };
+    let r = ask(json!({"thinking": {"type": "disabled"}}));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        r.json()["content"],
+        json!([{"type": "text", "text": "Hello!"}])
+    );
+    let off = counted(addr, json!({"thinking": {"type": "disabled"}}));
+    assert_eq!(
+        off,
+        counted(
+            addr,
+            json!({"chat_template_kwargs": {"enable_thinking": false}})
+        )
+    );
+    assert!(off > counted(addr, json!({})), "{off}");
+    assert_eq!(
+        counted(addr, json!({"thinking": {"type": "adaptive"}})),
+        counted(addr, json!({}))
+    );
+    let r = ask(json!({
+        "thinking": {"type": "disabled"},
+        "chat_template_kwargs": {"enable_thinking": true},
+    }));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(
+        r.body.contains("thinking.type is disabled") && r.body.contains("opposite thinking"),
+        "{}",
+        r.body
+    );
+}
+
+/// `thinking: {"type": "enabled", "budget_tokens": N}` on Inkling 2 is not refused: clients send
+/// it on every request, and no tracker closes this model's thinking block, so the request runs
+/// with the thinking the template has, unbounded (the thinking block and the text block both
+/// come back), and the prompt is the one a request with no `thinking` renders. Mutant: a
+/// conversion that keeps the budget is the chat path's 400.
+#[test]
+#[ignore = "gate: just gate-serve"]
+fn hw_inkling2_messages_enabled_budget_is_not_refused() {
+    let reply = format!("{H}<|content_thinking|>Greet back.{E}{H}<|content_text|>Hello!{E}");
+    let addr = start(&reply, MINI);
+    for budget in [2048, 1] {
+        let r = post(
+            addr,
+            "/v1/messages",
+            &json!({
+                "max_tokens": 400,
+                "messages": [{"role": "user", "content": "Hello"}],
+                "thinking": {"type": "enabled", "budget_tokens": budget},
+            }),
+        );
+        assert_eq!(r.status, 200, "{budget}: {}", r.body);
+        assert_eq!(
+            r.json()["content"],
+            json!([
+                {"type": "thinking", "thinking": "Greet back.", "signature": ""},
+                {"type": "text", "text": "Hello!"},
+            ]),
+            "{budget}"
+        );
+    }
+    assert_eq!(
+        counted(
+            addr,
+            json!({"thinking": {"type": "enabled", "budget_tokens": 2048}})
+        ),
+        counted(addr, json!({}))
     );
 }

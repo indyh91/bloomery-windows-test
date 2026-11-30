@@ -43,8 +43,7 @@ embed 0 0 0
 # table's runs (a checkpoint folder's shards) read-only with memmap2's map, one block with its SAFETY line.
 # PIN(2026-10-23): engram 11 -> 12 blocks, 0 -> 1 fns, new test-only syscall recorder forwards
 # whole pages of a read-only file mapping to libc::madvise, one block with its SAFETY line.
-# PIN(2026-11-27): the Windows positioned reader passes a synchronous file and a borrowed buffer to Win32.
-# Both DirectFile constructors establish the contract documented at the call.
+# PIN(2026-11-30): Windows positioned reader adds one audited Win32 block.
 engram 13 1 0
 engram-lab 0 0 0
 gguf 7 2 0
@@ -912,7 +911,25 @@ gguf 7 2 0
 # (route_dial.rs: route_resident_bias, route_cut_weights, route_census_add) index their launch-contract-sized slices with
 # get_unchecked and write through DisjointSlice or the device atomics, plus the entries' module load; each block has its
 # SAFETY line.
-gpu 3843 486 10
+# PIN(2026-11-28): gpu 3843 -> 3858 blocks, 486 -> 490 fns, new kernel entries, not old code relaxed: Inkling 2's fused
+# decode launches (linear/conv_tail.rs: q8_0_gemv_conv_join, card_acc_8_conv_add; qk_clip_conv_append; norm_proj's
+# 16-row Q8_0 walk), each kernel an unsafe fn over device slices with its SAFETY lines.
+# PIN(2026-11-28): gpu 3858 -> 3862 blocks, new code, not old code relaxed: the streamed slot state's four card copies
+# (checkpoint/saved.rs read_halves, read_words, write_halves, write_words: one dtoh_2d or htod_2d each over a bounded
+# chunk), each with its SAFETY line.
+# PIN(2026-11-28): gpu 3862 -> 3864 blocks, a new kernel entry, not old code relaxed: q8f32.rs f32_gemv_mcol (the F32 gemv's
+# warp-a-row walk for the two to eight columns of a verify): its two blocks, the lane walk and the store of the sums, each with
+# its SAFETY line.
+# PIN(2026-11-28): gpu 3864 -> 3866 blocks, 490 -> 491 fns, a new kernel entry, not old code relaxed: add3, the MoE layer's
+# output add (delta + shared expert's down, then the residual) as one launch; view.rs's Elem3 (one unsafe fn constructor, one
+# block in its sum) and the entry's one block that builds it, each with its SAFETY line.
+# PIN(2026-11-28): gpu 3866 -> 3867 blocks, new code, not old code relaxed: the residency machine's write of a lent expert's
+# tier word (`write_tier_words`' one `mem_batch` over the tier's card copy of its places), with its SAFETY line.
+# PIN(2026-11-28): gpu 3867 -> 3887 blocks, new kernel entry, not old code relaxed: Inkling 2's fused ffn front
+# (route_norm.rs: sigmoid_128_8_router_norm, the ffn rms_norm, the card leg's q8_1 quantize and the E128 router in one
+# launch) indexes its launch-contract-sized slices with get_unchecked, writes through DisjointSlice and the device
+# atomics and holds the shared-memory row, plus its module load; each block has its SAFETY line.
+gpu 3887 491 10
 # PIN(2026-10-01): gpu-deepseek41 459 -> 464 blocks, 51 -> 52 fns, a new kernel entry, not old code relaxed:
 # ds41_ffn_card_acc_8_tier (the tier form of the card sum at 8 slots, chain/ffn/batch.rs) adds its two blocks and
 # card_acc_tier_at (the one unsafe fn) with its three, each with its SAFETY line.
@@ -1196,10 +1213,12 @@ models 0 0 0
 # (madvise(MADV_HUGEPAGE), its Linux and macOS bodies) and its test, each with its SAFETY line.
 # PIN(2026-10-25): os 32 -> 33 blocks, code moved in, not old code relaxed: advise_huge_within (moved from gpu's
 # host_filled advice, gpu comes down by the one that moved), with its SAFETY line.
-# PIN(2026-11-27): win.rs and its Windows tests add the Win32 affinity, cache topology, file I/O,
-# memory status, residency and working-set calls needed by the native host. Their SAFETY comments cover
-# handle lifetimes, initialized lengths, disk-sector alignment and the lifetime of locked mappings.
-os 61 14 0
+# PIN(2026-11-28): os 33 -> 38 blocks, new code, not old code relaxed: advise_willneed (the madvise(MADV_WILLNEED) over a
+# mapped span, one block) and its test's four (the file's read-only mapping, the mincore of its pages, the slice over the
+# mapping, the unmap), each with its SAFETY line.
+# PIN(2026-11-30): Win32 services and tests retain their audited blocks and functions.
+# PIN(2026-11-30): the Windows WILLNEED wrapper borrows a live slice for PrefetchVirtualMemory.
+os 67 14 0
 placement 0 0 0
 # PIN(2026-10-02): qdot 69 -> 77 blocks, 36 -> 41 fns, new kernels, not old code relaxed: the Q4_K/Q5_K row
 # lanes (pack_lanes_avx2, dot_lanes_avx2 and their helpers transpose8_epi32, transpose8_ps, lane_codes: five
@@ -1333,8 +1352,7 @@ sampler 4 4 1
 # PIN(2026-10-29): serve 54 -> 56 blocks, 0 -> 2 fns, 0 -> 1 impl, new test code: tests/callstream.rs counts the
 # bytes a streamed Qwen argument allocates through a global allocator that delegates to the system one (the impl, its
 # alloc and dealloc, one block each), each with its SAFETY line.
-# PIN(2026-11-27): the native console and shutdown handler use Windows console handles, event unions
-# and a control callback. Their SAFETY comments cover the active union member and handle ownership.
+# PIN(2026-11-30): Windows console and shutdown retain their audited blocks and callback.
 serve 73 3 1
 threads 3 0 1
 tokenizer 0 0 0

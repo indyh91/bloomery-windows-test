@@ -35,7 +35,9 @@ pub const MTP_DRAFT: &str = "BLOOMERY_MTP_DRAFT";
 pub const MTP_WINDOWS: &str = "BLOOMERY_MTP_WINDOWS";
 pub const MTP_WIDTH: &str = "BLOOMERY_MTP_WIDTH";
 pub const RESIDENCY: &str = "BLOOMERY_RESIDENCY";
+pub const NODE_LEND: &str = "BLOOMERY_NODE_LEND";
 pub const METAL_BREADCRUMB: &str = "BLOOMERY_METAL_BREADCRUMB";
+pub const METAL_MX8: &str = "BLOOMERY_METAL_MX8";
 pub const HOSTSTREAM: &str = "BLOOMERY_HOSTSTREAM";
 pub const XSTREAM: &str = "BLOOMERY_XSTREAM";
 pub const ELASTIC: &str = "BLOOMERY_ELASTIC";
@@ -65,6 +67,7 @@ pub const PREPARE_Q8: &str = "BLOOMERY_PREPARE_Q8";
 pub const AUTOTUNE: &str = "BLOOMERY_AUTOTUNE";
 pub const INK2_DENSE: &str = "BLOOMERY_INK2_DENSE";
 pub const INK2_PASSES: &str = "BLOOMERY_INK2_PASSES";
+pub const INK2_PASS_ACT: &str = "BLOOMERY_INK2_PASS_ACT";
 pub const REPLAY_POISON: &str = "BLOOMERY_REPLAY_POISON";
 pub const ROUTE_RESIDENT_BONUS: &str = "BLOOMERY_ROUTE_RESIDENT_BONUS";
 pub const ROUTE_TOPK: &str = "BLOOMERY_ROUTE_TOPK";
@@ -91,6 +94,12 @@ pub const INK2_LOOPCD_REF: &str = "BLOOMERY_INK2_LOOPCD_REF";
 /// last place: 2.
 pub const INK2_LOOPCD_PLACES: u32 = 3;
 pub const INK2_LOOPCD_MAX: u64 = 2000;
+
+pub const RECALL_WIDE: &str = "BLOOMERY_RECALL_WIDE";
+
+/// The widest window `BLOOMERY_RECALL_WIDE` takes, in rows: the Inkling 2 body's wide verify
+/// window (`model::arch::inkling2::place::WIDE_VERIFY_ROWS` holds itself equal to it).
+pub const RECALL_WIDE_MAX: usize = 32;
 
 /// The largest `BLOOMERY_PREFILL_GROUP`: the batches a V4.1 prompt group
 /// holds at most, which the body's buffers are sized for.
@@ -659,14 +668,17 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
     LeverSpec {
         name: DRAFT,
         class: Class::M,
-        kind: Kind::Words(&["lookup", "dspark", "mtp", "off"]),
+        kind: Kind::Words(&["lookup", "recall", "dspark", "mtp", "off"]),
         default: Unset::Means(
             "the plain path, one token a step; `generate_qwen3moe` on a qwen4exp file and \
              `bloomery-serve-qwen38` under `--place a`: `mtp` when the MTP draft file is there \
              (on the server, on one slot), else the plain path with a `load draft=off` record \
              naming why; the GLM seat of \
              `bloomery-serve`: `mtp` under `--place a` or `bp` on a file of one next-token layer, else the \
-             plain path, with a `draft unset` record naming why (`bloomery_levers::glm_unset`)",
+             plain path, with a `draft unset` record naming why (`bloomery_levers::glm_unset`); \
+             the Inkling 2 seat of `bloomery-serve`: the DSpark draft where its folder is found, \
+             else `recall`, on the whole-card load whose plan holds the draft beside the \
+             context, else the plain path, the `draft rule` record naming which and why",
         ),
         doc: "`generate_ds41` and `bloomery-serve-ds41`: `lookup` serves an n-gram lookup \
               draft, `dspark` the DSpark draft (`$BLOOMERY_DSPARK_MODEL`), through the skewed \
@@ -759,7 +771,19 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               from the plain run's at a near tie; the \
               plain run planned on the budget less the draft's bytes (`BLOOMERY_CARD_BUDGET`) \
               holds the same experts and its ids are the drafted run's. `off` and unset are \
-              the plain path. Every other binary and \
+              the plain path. `recall` serves the recall draft behind the same width chooser: the \
+              ids that followed the longest earlier match of the context's tail, as many as the \
+              body's verify takes rows less one (7 on an 8-row body), one context a slot, a \
+              round of several slots running one slot's pass at a time; the qwen3 seat of \
+              `bloomery-serve` on the same whole-card verifying load `lookup` takes, and the \
+              Inkling 2 seat's whole-card load, serve it, and the \
+              greedy ids are the plain run's. The Inkling 2 seat takes `lookup`, `recall`, \
+              `dspark` and `off`; unset serves the DSpark draft where the folder is found as \
+              `dspark` finds it and the plan holds it, the recall draft where it is not (it \
+              reads no file and sets no bytes aside), and the plain path on a load that is \
+              not the whole-card one or a plan with no room for a draft beside the context, \
+              each miss named in the `draft rule` record's why; a found checkpoint folder that \
+              does not open is refused, as under a set word. Every other binary and \
               family refuses each word by name, `off` included (the qwen3 and raon1 seats' apart).",
         site: Site::Parsed {
             left: &[],
@@ -1128,6 +1152,38 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
               census` record's `picks`, `card`, `promote_bytes` and `demote_bytes` read the hit \
               rate and the bytes the machine moved over a span. \
               Every other binary refuses it set, by name.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: NODE_LEND,
+        class: Class::A,
+        kind: Kind::Flag,
+        default: Unset::Means(
+            "on where the load builds a residency machine whose tier experts have a card copy \
+             of their places, off where it does not",
+        ),
+        doc: "Adaptive residency (`BLOOMERY_RESIDENCY=mid-…`): `1` lets the residency rule \
+              admit an expert homed on a tier card or a node into the stage card's churn pool \
+              like any expert off the card (a lend) and evict it back to its tier slot like \
+              any resident; `0` keeps tier experts where the plan put them for the machine's \
+              life. A lent expert's bytes are staged from the host's own file like any \
+              admit's, the tier keeps its copy and is never read or written, and the card's \
+              handoff stops sending the expert to the tier the pass it lands in and sends it \
+              again the pass it is evicted in (the tier's place word of the expert is the \
+              machine's to write). A prompt call's pick never lends. Unset lends where the \
+              machine can: a map with experts homed on a tier, and a card copy of the places \
+              of every tier that holds them; a map with no tier expert, or a tier without that \
+              copy, keeps its experts where the plan put them, and unset never refuses a \
+              load. `1` on a load whose tier experts have no card copy of their places \
+              refuses, by name, and every binary that opens no residency machine ignores the \
+              lever. Read where a placed load builds its residency machine \
+              (`bloomery_levers::node_lend`), below every binary's `main`; the machine takes \
+              the asked value as an `Option<bool>` in its config, resolves unset when it \
+              holds the map, and spawns the read-ahead threads of a lend only when it \
+              lends.",
         site: Site::Parsed {
             left: &[],
             phase: Phase::Load,
@@ -1609,6 +1665,61 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
         },
     },
     LeverSpec {
+        name: METAL_MX8,
+        class: Class::A,
+        kind: Kind::Words(&["quads", "rows"]),
+        default: Unset::Means("`quads` on an Inkling 2 run"),
+        doc: "`generate_metal` and `bloomery-serve-metal` on an Inkling 2 official checkpoint \
+              folder: the layout the MXFP8 coda's routed expert stacks (stored layers 20 to 23, \
+              the four coda visits of a step) are loaded in. `quads` (unset) holds four groups' \
+              codes interleaved a lane (a SIMD group loads 128 contiguous bytes for four \
+              groups) and reads them with an integer decode, in the decode mat-vec and the \
+              prompt pass's grouped tiles; `rows` is the 33-byte group of the folder's own \
+              order and the mat-vec that decodes with `exp2`, the same-binary arm. Same bytes, \
+              same launches, the same per-lane sum order: the output bits, the logits and the \
+              fault words are the same under both words (a difference is a defect). The stacks \
+              are written once at the load, one layout a session, so no setter changes it \
+              between calls. Refused by name on a file that is not an Inkling 2 one.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
+        },
+    },
+    LeverSpec {
+        name: INK2_PASS_ACT,
+        class: Class::A,
+        kind: Kind::Words(&["full", "gate-up", "exact"]),
+        default: Unset::Is("full"),
+        doc: "Inkling 2: the form the prompt pass hands its routed-expert GEMMs on the layers \
+              whose experts are NVFP4, on a build with the native FP4 product. `full` (the \
+              default, the faster path) quantizes the rows to FP4 (E2M1 codes, one UE4M3 scale \
+              a 16 values) before the gate·up and the down GEMMs, which run on the card's FP4 \
+              tensor-core product: W4A4. `gate-up` does that for the gate·up GEMM and keeps the \
+              down GEMM's rows in 8 bits, W4A8, so it gives back part of the speed for a smaller \
+              change to the outputs. `exact` keeps every routed GEMM on 8-bit rows, W4A8, the \
+              pass as it ran before the FP4 rows. An accuracy lever, opt-in: the default is the \
+              faster path, `full`, whose prompt-pass outputs differ from `exact`'s by FP4's \
+              per-block rounding. The cost: one layer's route block against the 8-bit step \
+              leg reads rel-L2 1.1 % under `exact`, 14.8 % under `gate-up` and 17.4 % under \
+              `full` (gate-inkling2-pp, the fixture's experts, seeded rows: bands that catch a \
+              bug, not a quality figure). The speed: `full` is the fastest and `exact` the \
+              slowest, `gate-up` between them (its place is derived, not measured). Only the \
+              prompt pass reads it; a decode step, a verify's rows \
+              and a layer whose experts are not NVFP4 run the same under every word. Changeable \
+              between calls of one loaded model through `GpuModel::<Body>::set_pass_act`, the \
+              environment value the initial one. Nothing changes where the build has no native \
+              FP4 product.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Runtime {
+                setter: Setter {
+                    file: "crates/gpu/src/arch/inkling2/body.rs",
+                    item: "set_pass_act",
+                },
+            },
+        },
+    },
+    LeverSpec {
         name: INK2_LOOPCD,
         class: Class::A,
         kind: Kind::Decimal {
@@ -1663,6 +1774,27 @@ pub(crate) static REGISTRY: &[LeverSpec] = &[
                     item: "set_loopcd",
                 },
             },
+        },
+    },
+    LeverSpec {
+        name: RECALL_WIDE,
+        class: Class::A,
+        kind: Kind::Words(&["off", "24", "32"]),
+        default: Unset::Is("off"),
+        doc: "Inkling 2: the rows of the wide verify window the load builds for, `24` or `32`; \
+              `off` (the default) keeps the captured verify's 8. Each visit's short-conv ring \
+              holds the conv's reach and the window (3 + 8 = 11 rows `off`, 27 at `24`, 35 at \
+              `32`), so a rollback of up to that many positions below the written end finds \
+              every input its next step reads: the seat's rollback and its prefix keep reach \
+              that deep, and the plan counts the ring at that size (`off` counts what it always \
+              did). The window is a width the load provides for and nothing walks it yet: the \
+              draft's verify stays the captured 8 rows. It costs 20.4 MB (`24`) or 30.7 MB \
+              (`32`) of card memory on the Mini [derived: 48 visits · 6,656 channels · 4 B · the \
+              rows past 8]. Read where the seat plans and opens the model; refused by name \
+              where a word is none of the row's.",
+        site: Site::Parsed {
+            left: &[],
+            phase: Phase::Load,
         },
     },
     LeverSpec {

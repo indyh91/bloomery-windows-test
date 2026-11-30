@@ -112,6 +112,13 @@
 //!   name.
 //! - placement: a machine built on a thread pinned to one cpu runs each of
 //!   its lane threads off that cpu.
+//! - hints: a machine whose config does not lend starts no `swap-advise`
+//!   thread, one that lends starts `ADVISE_THREADS` (its mutant: the lane
+//!   starts them for every machine); unset lends over a map whose tier holds
+//!   experts and has the card's copy of its places, and over no other (its
+//!   mutants: unset lends everywhere; unset never lends; unset over a tier
+//!   with no copy is refused), and a machine asked to lend over a tier with
+//!   no copy is refused by name.
 //! - lane-a: a reset under a closed window (c7's arm, every job's staging
 //!   paced so that jobs taken one after another overlap) stages its seed
 //!   copies on two lane threads or more, back at the seed, and the trace
@@ -360,7 +367,7 @@ mod gate {
     use std::time::{Duration, Instant};
 
     use bloomery_gpu::host::PassKind;
-    use bloomery_gpu::host::lane::{LANE_THREADS, LaneStats, RING_SLOTS};
+    use bloomery_gpu::host::lane::{ADVISE_THREADS, LANE_THREADS, LaneStats, RING_SLOTS};
     use bloomery_gpu::host::slots::{HOST, Slot, SlotMap};
     use bloomery_gpu::host::swap::{
         CallCfg, CallPick, CallReport, CardTable, HostSite, Leak, LeakReason, MachineCfg,
@@ -792,17 +799,22 @@ mod gate {
         }
     }
 
-    /// The tids of this process's threads named as the swap machine names
-    /// its lane threads.
-    fn staging_tids() -> Result<Vec<String>, GateError> {
+    /// The tids of this process's threads named `name`.
+    fn tids_named(name: &str) -> Result<Vec<String>, GateError> {
         let mut out = Vec::new();
         for t in std::fs::read_dir("/proc/self/task")? {
             let t = t?;
-            if task_comm(&t)?.as_deref() == Some("swap-staging") {
+            if task_comm(&t)?.as_deref() == Some(name) {
                 out.push(t.file_name().to_string_lossy().into_owned());
             }
         }
         Ok(out)
+    }
+
+    /// The tids of this process's threads named as the swap machine names
+    /// its lane threads.
+    fn staging_tids() -> Result<Vec<String>, GateError> {
+        tids_named("swap-staging")
     }
 
     /// Cpus in a kernel cpu list (`0-63`, `0,32`, `0-3,8`).
@@ -883,6 +895,72 @@ mod gate {
             lanes.len(),
             verdict(ok)
         );
+        Ok(ok)
+    }
+
+    /// hints: what a machine's lend ask comes to, read at the `swap-advise`
+    /// threads its lane starts (a machine that does not lend starts the lane's
+    /// threads and no more, one that lends starts [`ADVISE_THREADS`]) and at
+    /// whether it opens. Over a map with no tier expert, `Some(false)` and
+    /// unset do not lend and `Some(true)` does. Over a map whose tier holds
+    /// experts and has no card copy of its places, unset does not lend and
+    /// opens, `Some(true)` is refused by name; with the copy, unset lends.
+    fn hints(
+        gpu: &Gpu,
+        pm: &probe_kernels::LoadedModule,
+        trace: &Trace,
+    ) -> Result<bool, GateError> {
+        // (arm, the map holds tier experts, the card holds the tier's places,
+        // the ask, the threads wanted or `None` for a refusal by name)
+        type Arm = (&'static str, bool, bool, Option<bool>, Option<usize>);
+        const ARMS: [Arm; 6] = [
+            ("off, no tier expert", false, false, Some(false), Some(0)),
+            (
+                "on, no tier expert",
+                false,
+                false,
+                Some(true),
+                Some(ADVISE_THREADS),
+            ),
+            ("unset, no tier expert", false, false, None, Some(0)),
+            ("unset, tier experts, no copy", true, false, None, Some(0)),
+            ("on, tier experts, no copy", true, false, Some(true), None),
+            (
+                "unset, tier experts, copy",
+                true,
+                true,
+                None,
+                Some(ADVISE_THREADS),
+            ),
+        ];
+        let tiers = tier_sets(trace);
+        let mut ok = true;
+        for (arm, tiered, copy, ask, want) in ARMS {
+            let before = tids_named("swap-advise")?;
+            let map = seed_map(if tiered { &tiers } else { &[] })?;
+            if copy {
+                map.tier_places(gpu.stream(), 0)?;
+            }
+            let asked = MachineCfg {
+                lend: ask,
+                ..cfg(DELAY, DEADLINE)
+            };
+            let r = start(gpu, pm, map, Faults::default(), asked)?;
+            let now = tids_named("swap-advise")?;
+            let started = now.iter().filter(|t| !before.contains(t)).count();
+            let good = match (want, &r.err) {
+                (Some(n), None) => started == n,
+                (None, Some(e)) => e.contains("no card copy"),
+                _ => false,
+            };
+            println!(
+                "hints: {arm}: {started} swap-advise threads (want {want:?}), error {} {}",
+                show(&r.err),
+                verdict(good)
+            );
+            ok &= good;
+            drop(r);
+        }
         Ok(ok)
     }
 
@@ -1539,6 +1617,7 @@ mod gate {
             max_rows: MAX_ROWS,
             unrouted: Vec::new(),
             deadline,
+            lend: Some(false),
         }
     }
 
@@ -5936,6 +6015,7 @@ mod gate {
         ok &= fault_code()?;
         ok &= stall(&gpu, &pm, &trace)?;
         ok &= placement(&gpu, &pm)?;
+        ok &= hints(&gpu, &pm, &trace)?;
         ok &= lane_window(&gpu, &pm, &trace, &a)?;
         ok &= lane_due(&gpu, &pm, &trace, &a)?;
         ok &= lane_flush(&gpu, &pm, &trace, &a)?;

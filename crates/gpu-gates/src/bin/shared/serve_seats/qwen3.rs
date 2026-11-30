@@ -269,10 +269,10 @@ use serve::media::{MediaFeed, SharedMediaModel};
 use serve::{CacheNote, DraftProps, Drafted, EngineProps, Saved, ServeError};
 use tokenizer::Tokenizer;
 
-use super::drafted::{LOOKUP_ROWS, Lookups, SlotDrafts};
+use super::drafted::{HistoryDrafts, LOOKUP_ROWS, SlotDrafts};
+use super::recalled::RECALL_ROWS;
 use super::served::{self, ServedDraft};
 use super::{folder, qwen3_folder};
-use crate::draft::Draft;
 use crate::dspark_hf;
 use crate::quiet::Quiet;
 
@@ -590,6 +590,16 @@ trait Body3: SlotRows<Seq: 'static> + app::Prompt + app::Keep + Sized + 'static 
     ) -> Result<Option<ServedDraft<Self>>, GateError> {
         Ok(None)
     }
+    /// The recall draft beside this body's model, as [`Body3::open_lookup`]
+    /// opens the lookup. Refused by the default: only a body whose session
+    /// verifies [`RECALL_ROWS`] rows takes one.
+    fn open_recall(
+        _s: &mut app::Session<Self>,
+        _slots: usize,
+        _mode: WidthMode,
+    ) -> Result<Option<ServedDraft<Self>>, GateError> {
+        Ok(None)
+    }
     /// The load runs its routed experts on the host tier too.
     fn placed(m: &GpuModel<Self>) -> Result<bool, GateError>;
     /// The load hangs an expert tier card that holds an expert (the placed
@@ -628,29 +638,35 @@ trait Body3: SlotRows<Seq: 'static> + app::Prompt + app::Keep + Sized + 'static 
         let _ = (s, rows);
         Err("a round of several slots as one pass: this body runs its slots in turns".into())
     }
-    /// [`Body3::one_pass_round`] on a lookup load, each slot's lookup
-    /// context told of its row ([`super::rounds::step_rows_lookup`]).
-    /// Refused by the default: only `Body35` verifies several slots' lookup
-    /// windows together (`bind::verifies_slots`), so only its lookup load
-    /// runs one pass.
-    fn lookup_step_round(
+    /// [`Body3::one_pass_round`] on a history-draft load, each slot's
+    /// context told of its row ([`super::rounds::step_rows_history`]).
+    /// Refused by the default: only `Body35` verifies several slots' history
+    /// windows together (`bind::verifies_slots`), so only its load runs one
+    /// pass.
+    fn history_step_round(
         s: &mut app::Session<Self>,
         rows: &mut [SlotStep],
-        lookups: &mut Lookups<app::Session<Self>>,
+        history_drafts: &mut HistoryDrafts<app::Session<Self>>,
     ) -> Result<usize, GateError> {
-        let _ = (s, rows, lookups);
-        Err("a lookup round of several slots as one pass: this body runs its slots in turns".into())
+        let _ = (s, rows, history_drafts);
+        Err(
+            "a history-draft round of several slots as one pass: this body runs its slots in turns"
+                .into(),
+        )
     }
-    /// One round of several slots' lookup windows as passes of
-    /// `GpuModel::verify_slots` ([`super::rounds::pass_rows_lookup`]).
-    /// Refused by the default, as [`Body3::lookup_step_round`] is.
-    fn lookup_pass_round(
+    /// One round of several slots' history-draft windows as passes of
+    /// `GpuModel::verify_slots` ([`super::rounds::pass_rows_history`]).
+    /// Refused by the default, as [`Body3::history_step_round`] is.
+    fn history_pass_round(
         s: &mut app::Session<Self>,
         rows: &mut [SlotPassRow],
-        lookups: &mut Lookups<app::Session<Self>>,
+        history_drafts: &mut HistoryDrafts<app::Session<Self>>,
     ) -> Result<usize, GateError> {
-        let _ = (s, rows, lookups);
-        Err("a lookup round of several slots as one pass: this body runs its slots in turns".into())
+        let _ = (s, rows, history_drafts);
+        Err(
+            "a history-draft round of several slots as one pass: this body runs its slots in turns"
+                .into(),
+        )
     }
     /// One prompt call of `ids` with the `encoded` rows of the call's images spliced in, each
     /// span carrying its image's token grid ([`vision_seat::SpanRows::image_spans`]); the greedy
@@ -1004,6 +1020,25 @@ impl Body3 for Body35 {
         Ok(Some(ServedDraft::lookup(s, slots, mode, &mut log, None)?))
     }
 
+    /// The recall draft beside the whole-card verifying target: one context a
+    /// resident slot, each behind the width chooser of `mode`, verified by
+    /// the session's whole pass of [`RECALL_ROWS`] rows. The body keeps no
+    /// token history, as for the lookup.
+    fn open_recall(
+        s: &mut app::Session<Body35>,
+        slots: usize,
+        mode: WidthMode,
+    ) -> Result<Option<ServedDraft<Body35>>, GateError> {
+        const {
+            assert!(
+                RECALL_ROWS == <app::Session<Body35> as runtime::Verify>::MAX_ROWS,
+                "the recall draft's pass is the body's whole pass of rows"
+            );
+        }
+        let mut log = Quiet;
+        Ok(Some(ServedDraft::recall(s, slots, mode, &mut log, None)?))
+    }
+
     fn placed(m: &Qwen35moeModel) -> Result<bool, GateError> {
         Ok(m.body(NAME)?.placed().is_some())
     }
@@ -1064,25 +1099,25 @@ impl Body3 for Body35 {
         super::rounds::step_rows_one_pass(s, rows)
     }
 
-    /// The busy rows as one pass, each slot's lookup context told of its row
-    /// ([`super::rounds::step_rows_lookup`]).
-    fn lookup_step_round(
+    /// The busy rows as one pass, each slot's history-draft context told of
+    /// its row ([`super::rounds::step_rows_history`]).
+    fn history_step_round(
         s: &mut app::Session<Body35>,
         rows: &mut [SlotStep],
-        lookups: &mut Lookups<app::Session<Body35>>,
+        history_drafts: &mut HistoryDrafts<app::Session<Body35>>,
     ) -> Result<usize, GateError> {
-        super::rounds::step_rows_lookup(s, rows, lookups)
+        super::rounds::step_rows_history(s, rows, history_drafts)
     }
 
-    /// Every slot's lookup window verified together
-    /// ([`super::rounds::pass_rows_lookup`]): the body settles each slot's
+    /// Every slot's history-draft window verified together
+    /// ([`super::rounds::pass_rows_history`]): the body settles each slot's
     /// partial keep at the commit (`SlotRows::keep_slot`).
-    fn lookup_pass_round(
+    fn history_pass_round(
         s: &mut app::Session<Body35>,
         rows: &mut [SlotPassRow],
-        lookups: &mut Lookups<app::Session<Body35>>,
+        history_drafts: &mut HistoryDrafts<app::Session<Body35>>,
     ) -> Result<usize, GateError> {
-        super::rounds::pass_rows_lookup(s, rows, lookups)
+        super::rounds::pass_rows_history(s, rows, history_drafts)
     }
 
     /// The session's media call ([`vision_seat::Encoded::prompt`]): each image's span of the call
@@ -1241,6 +1276,12 @@ impl<B: Body3> Q3<B> {
                     B::ARCH
                 )
             })?,
+            Draft::Recall => B::open_recall(&mut s, slots, width)?.ok_or_else(|| {
+                format!(
+                    "BLOOMERY_DRAFT=recall: a {} body takes no recall draft",
+                    B::ARCH
+                )
+            })?,
         };
         let total = t.elapsed();
         Record::new(&record::LOAD_QWEN3)
@@ -1312,10 +1353,12 @@ impl<B: Body3> Seat for Q3<B> {
     /// ([`app::Prompt::closes`]), the target's row read after it. A call the
     /// DSpark draft takes (its call feeds the draft's rows besides the
     /// target's) and one the body does not fold take the call less that id,
-    /// then its step ([`bind::prefill_then_step`]).
+    /// then its step ([`bind::prefill_then_step`]). A history draft takes no
+    /// call: the closing call runs through [`ServedDraft::prefill`], which feeds
+    /// the ids and the argmax to the slot's context.
     fn prefill_next(&mut self, ids: &[u32], row: Option<&mut [f32]>) -> Result<u32, GateError> {
-        let closes =
-            self.draft.rows() == 1 && <B as app::Prompt>::closes(self.s.model(), ids.len())?;
+        let closes = !self.draft.takes_prompt_call()
+            && <B as app::Prompt>::closes(self.s.model(), ids.len())?;
         bind::prefill_closing(self, ids, row, closes)
     }
 
@@ -1435,7 +1478,7 @@ impl<B: Body3> Seat for Q3<B> {
         self.s.slots()
     }
 
-    /// Whether the seat keeps its draft's state per slot: the lookup draft's
+    /// Whether the seat keeps its draft's state per slot: a history draft's
     /// context is a slot's own ([`ServedDraft::slot_drafts`]), the DSpark
     /// draft's is one sequence's.
     fn slot_drafts(&self) -> bool {
@@ -1463,7 +1506,7 @@ impl<B: Body3> Seat for Q3<B> {
     /// of the busy rows while the open decided so ([`Q3::one_pass`], through
     /// [`Body3::one_pass_round`] — the rows' answers and lent logits rows
     /// from the pass's own per-row heads, slot 0 left selected — or on a
-    /// lookup load [`Body3::lookup_step_round`]), else the seat's fallback —
+    /// history-draft load [`Body3::history_step_round`]), else the seat's fallback —
     /// a select and a step a row — every round of a body with no one pass of
     /// its slots, and the round a load of one slot never runs.
     fn step_slots(&mut self, rows: &mut [SlotStep]) -> Result<(), String> {
@@ -1472,8 +1515,8 @@ impl<B: Body3> Seat for Q3<B> {
             self,
             one_pass,
             rows,
-            |q, rows| match q.draft.lookups_mut() {
-                Some(l) => B::lookup_step_round(&mut q.s, rows, l),
+            |q, rows| match q.draft.history_drafts_mut() {
+                Some(l) => B::history_step_round(&mut q.s, rows, l),
                 None => B::one_pass_round(&mut q.s, rows),
             },
             |_| Ok(()),
@@ -1481,9 +1524,9 @@ impl<B: Body3> Seat for Q3<B> {
     }
 
     /// One round of several slots' drafted passes
-    /// ([`super::rounds::pass_round`]): on a lookup load the open decided to
+    /// ([`super::rounds::pass_round`]): on a history-draft load the open decided to
     /// run as one pass ([`Q3::one_pass`]), every slot's window verified
-    /// together ([`Body3::lookup_pass_round`]); else the fallback loop (a
+    /// together ([`Body3::history_pass_round`]); else the fallback loop (a
     /// select and a pass a row). The DSpark draft serves one slot, so no
     /// other drafted load runs a round of several.
     fn pass_slots(&mut self, rows: &mut [SlotPassRow]) -> Result<(), String> {
@@ -1492,8 +1535,8 @@ impl<B: Body3> Seat for Q3<B> {
             self,
             one_pass,
             rows,
-            |q, rows| match q.draft.lookups_mut() {
-                Some(l) => B::lookup_pass_round(&mut q.s, rows, l),
+            |q, rows| match q.draft.history_drafts_mut() {
+                Some(l) => B::history_pass_round(&mut q.s, rows, l),
                 None => Err(
                     "a drafted round of several slots as one pass: only the lookup \
                              draft serves several slots"
@@ -1919,6 +1962,7 @@ fn pass_of<B: Body3>(slots: usize, tiered: bool, draft: Draft) -> Pass {
     let window = match draft {
         Draft::Off => None,
         Draft::Lookup => Some(LOOKUP_ROWS),
+        Draft::Recall => Some(RECALL_ROWS),
         Draft::Dspark => Some(DSPARK_ROWS),
     };
     Pass::of_body::<B>(slots, B::serves_one_pass(tiered), window)
@@ -2024,7 +2068,7 @@ fn auto_slots(
     let mtp = match word {
         Word::Mtp => true,
         Word::Off => record_rows > 0,
-        Word::Lookup | Word::Dspark => false,
+        Word::Lookup | Word::Recall | Word::Dspark => false,
     };
     if mtp {
         return Ok(auto.one("the in-file MTP draft serves one sequence"));
@@ -2506,17 +2550,32 @@ struct DraftFacts {
 fn verdict_drafts(word: Word, f: DraftFacts) -> Drafts {
     let text_one = !f.media && f.slots == 1 && f.in_file;
     match word {
-        Word::Dspark | Word::Lookup => Drafts::Served,
+        Word::Dspark | Word::Lookup | Word::Recall => Drafts::Served,
         Word::Mtp if text_one => Drafts::InFile,
         Word::Off if text_one && f.unset && f.place_a => Drafts::InFile,
         Word::Mtp | Word::Off => Drafts::None,
     }
 }
 
+/// The draft a load serves, [`Word`] as [`served_draft`] reads it: none, or one this seat opens.
+/// The recall draft is this seat's alone (its window is a whole pass of the body), so the V4.1
+/// and tiered seats' [`crate::draft::Draft`] has no such word and refuses it by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Draft {
+    /// The plain path, or the file's own next-token layer ([`decide_q35`] decides it apart).
+    Off,
+    /// The n-gram lookup.
+    Lookup,
+    /// The draft of the longest earlier match of the context's tail.
+    Recall,
+    /// The DSpark draft.
+    Dspark,
+}
+
 /// `BLOOMERY_DRAFT` as this seat reads it. Unset and `off` are
 /// [`Word::Off`] here; the seat decides afterwards whether a qwen35moe file's
-/// in-file layer drafts. `lookup` and `dspark` stay the served drafts
-/// ([`crate::draft::Draft`]). (`Draft::from_levers` is the V4.1 binaries'
+/// in-file layer drafts. `lookup`, `recall` and `dspark` stay the served
+/// drafts ([`Draft`]). (`crate::draft::Draft::from_levers` is the V4.1 binaries'
 /// parse, which refuses `off` and registers the V4.1 draft record; this one
 /// needs neither.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2526,6 +2585,8 @@ enum Word {
     Off,
     /// The n-gram draft.
     Lookup,
+    /// The draft of the longest earlier match of the context's tail.
+    Recall,
     /// The DSpark draft.
     Dspark,
     /// The file's own next-token layer.
@@ -2536,7 +2597,7 @@ enum Word {
 fn draft_asked(levers: &Levers) -> Result<Option<DraftWord>, GateError> {
     levers.draft_word(&DraftWord::ALL).map_err(|e| {
         format!(
-            "BLOOMERY_DRAFT is lookup, dspark, mtp, off or unset, not {:?}",
+            "BLOOMERY_DRAFT is lookup, recall, dspark, mtp, off or unset, not {:?}",
             e.word.as_str()
         )
         .into()
@@ -2548,20 +2609,22 @@ fn word(levers: &Levers) -> Result<Word, GateError> {
     Ok(match draft_asked(levers)? {
         None | Some(DraftWord::Off) => Word::Off,
         Some(DraftWord::Lookup) => Word::Lookup,
+        Some(DraftWord::Recall) => Word::Recall,
         Some(DraftWord::Dspark) => Word::Dspark,
         Some(DraftWord::Mtp) => Word::Mtp,
     })
 }
 
 /// [`Word`] from `BLOOMERY_DRAFT` for the `arch` file at `path`, `name` its
-/// architecture. `lookup` is refused by name on a qwen3moe file
-/// ([`lookup_refusal`]). `dspark` is the draft a qwen35moe file serves.
+/// architecture. `lookup` and `recall` are refused by name on a qwen3moe file
+/// ([`history_refusal`]). `dspark` is the draft a qwen35moe file serves.
 /// `mtp` on a qwen3moe file is refused by name before any plan: that body
 /// has no in-file next-token layer and runs no verify pass.
 fn draft_of(arch: Family, name: &str, levers: &Levers, path: &Path) -> Result<Word, GateError> {
     let word = word(levers)?;
     match (word, arch) {
-        (Word::Lookup, Family::Qwen3moe) => Err(lookup_refusal(arch).into()),
+        (Word::Lookup, Family::Qwen3moe) => Err(history_refusal("lookup", arch).into()),
+        (Word::Recall, Family::Qwen3moe) => Err(history_refusal("recall", arch).into()),
         (Word::Dspark, Family::Qwen3moe | Family::Qwen35) => Err(format!(
             "BLOOMERY_DRAFT=dspark: the DSpark draft serves a qwen35moe file (Qwen3.6-35B-A3B \
              or MiniCPM-V 4.7-35B-A3B); {} is a {name} file",
@@ -2577,26 +2640,27 @@ fn draft_of(arch: Family, name: &str, levers: &Levers, path: &Path) -> Result<Wo
     }
 }
 
-/// `word` as the served draft the lookup and DSpark paths take. `mtp` and
+/// `word` as the served draft the lookup, recall and DSpark paths take. `mtp` and
 /// the plain word are [`Draft::Off`]: the in-file decision is [`decide_q35`]'s,
 /// and [`served::draft_slots`] decides a count only for DSpark.
 fn served_draft(word: Word) -> Draft {
     match word {
         Word::Lookup => Draft::Lookup,
+        Word::Recall => Draft::Recall,
         Word::Dspark => Draft::Dspark,
         Word::Off | Word::Mtp => Draft::Off,
     }
 }
 
-/// Whether the served draft runs on a load whose body is `placed`: the lookup and DSpark drafts
-/// verify on a whole-card load only, so a placed one is refused by name before it loads.
+/// Whether the served draft runs on a load whose body is `placed`: the lookup, recall and DSpark
+/// drafts verify on a whole-card load only, so a placed one is refused by name before it loads.
 fn serves_on(served: Draft, placed: bool) -> bool {
     served == Draft::Off || !placed
 }
 
-/// Why `BLOOMERY_DRAFT=lookup` is refused on a qwen3moe file: the lookup
-/// draft needs a load whose session verifies several rows, and the qwen3moe
-/// body runs no pass of several rows.
+/// Why `BLOOMERY_DRAFT=lookup` or `recall` (`word`) is refused on a qwen3moe
+/// file: a draft of the token history needs a load whose session verifies
+/// several rows, and the qwen3moe body runs no pass of several rows.
 ///
 /// PIN(2026-10-22): the qwen35moe and qwen35 arms of this refusal are gone —
 /// the seat now opens the whole-card verifying load (`GpuModel::<Body35>::open_verifying`)
@@ -2604,9 +2668,9 @@ fn serves_on(served: Draft, placed: bool) -> bool {
 /// sentence is the qwen3moe body's own reason alone. The gate that proves it
 /// (`gate_qwen3_dspark`) gained the clause that the lookup's ids are the plain
 /// run's and the clause that `/props` names the lookup as the served draft.
-fn lookup_refusal(arch: Family) -> String {
+fn history_refusal(word: &str, arch: Family) -> String {
     format!(
-        "BLOOMERY_DRAFT=lookup on a {} file: the lookup draft needs a load that verifies \
+        "BLOOMERY_DRAFT={word} on a {} file: the {word} draft needs a load that verifies \
          several rows, and the qwen3moe body runs no pass of several rows; serve the plain path",
         arch.name()
     )
@@ -2667,7 +2731,7 @@ pub(crate) fn check(
                     levers,
                     (draft_asked(levers)? == Some(DraftWord::Off)).then_some("BLOOMERY_DRAFT=off"),
                 )?;
-                served::draft_slots(a.parallel, served_draft(word), true)?;
+                served::draft_slots(a.parallel, served_draft(word) == Draft::Dspark, true)?;
                 if word == Word::Mtp {
                     let auto = a.auto.is_some();
                     let (slots, _) = slots_given(a.parallel, a.ctx, auto, DEFAULT_SLOTS)?;
@@ -2716,7 +2780,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         .then_some("no draft selected"),
     )?;
     // The width chooser's record is printed on every request that may draft.
-    let may_draft = matches!(word, Word::Lookup | Word::Dspark | Word::Mtp)
+    let may_draft = matches!(word, Word::Lookup | Word::Recall | Word::Dspark | Word::Mtp)
         || (levers.draft().is_none() && matches!(arch, Family::Qwen35moe | Family::Qwen35));
     if may_draft {
         super::drafted::serves_widths();
@@ -2768,7 +2832,8 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     let (slots, from) = slots_given(a.parallel, a.ctx, a.auto.is_some(), DEFAULT_SLOTS)?;
     // The DSpark draft's window is one sequence's: several slots are refused by name.
     // `mtp` decides no count here.
-    let (slots, from) = served::draft_slots(a.parallel, served, true)?.unwrap_or((slots, from));
+    let (slots, from) =
+        served::draft_slots(a.parallel, served == Draft::Dspark, true)?.unwrap_or((slots, from));
     // The verify record rows the seat's whole-card qwen35 family load keeps
     // ([`verdict_drafts`]): every whole-fit verdict below prices the load
     // with them, before the load is known.
@@ -2891,6 +2956,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
         return Err(match served {
             Draft::Dspark => whole_card_refusal("dspark", "DSpark", why),
             Draft::Lookup => whole_card_refusal("lookup", "lookup", why),
+            Draft::Recall => whole_card_refusal("recall", "recall", why),
             Draft::Off => unreachable!("the plain path is never placed away"),
         });
     }
@@ -2925,7 +2991,7 @@ pub fn run(args: &[String], side: &side_seat::Flags) -> Result<ServeError, GateE
     )?;
     let draft_dir = match word {
         Word::Dspark => Some(dspark_hf::dir_from_env()?),
-        Word::Off | Word::Lookup | Word::Mtp => None,
+        Word::Off | Word::Lookup | Word::Recall | Word::Mtp => None,
     };
     let pass = match arch {
         Family::Qwen3moe => pass_of::<Body>(slots, tiered, served),
@@ -3228,6 +3294,7 @@ mod tests {
             assert_eq!(at(Word::Off, none), Drafts::None, "{none:?}");
         }
         assert_eq!(at(Word::Lookup, base), Drafts::Served);
+        assert_eq!(at(Word::Recall, base), Drafts::Served);
         assert_eq!(
             at(
                 Word::Dspark,
@@ -3320,6 +3387,7 @@ mod tests {
             (Word::Off, Drafts::None),
             (Word::Dspark, Drafts::Served),
             (Word::Lookup, Drafts::Served),
+            (Word::Recall, Drafts::Served),
         ] {
             let kept = unset_draft_yield(kind, Ok(chose(1024, fitted())), never)
                 .map(|(c, y)| (c.slot_ctx, y.is_none()));
@@ -3349,6 +3417,10 @@ mod tests {
         assert_eq!(pass_of::<Body35>(2, false, Draft::Lookup), Pass::One);
         assert_eq!(pass_of::<Body35>(2, false, Draft::Off), Pass::One);
         assert_eq!(pass_of::<Body35>(1, false, Draft::Lookup), Pass::One);
+        // The recall draft's window is the body's whole pass: two slots' windows
+        // do not fit one, so a round of them takes its slots in turns.
+        assert_eq!(pass_of::<Body35>(2, false, Draft::Recall), Pass::Turns);
+        assert_eq!(pass_of::<Body35>(1, false, Draft::Recall), Pass::One);
     }
 
     /// The seat reads `--place` as the shared grammar and leaves a tier card
